@@ -17,7 +17,7 @@ def _mount_path(path: str) -> Path:
     return Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), path))
 
 
-def _cpu_cgroup_mounts():
+def _cgroup_paths(controller):
     groups = {}
     for line in _read_text(PROC_SELF / "cgroup").splitlines():
         _, _, membership = line.partition(":")
@@ -25,7 +25,7 @@ def _cpu_cgroup_mounts():
         if found and group.startswith("/"):
             if not controllers:
                 groups["cgroup2"] = Path(group)
-            elif "cpu" in controllers.split(","):
+            elif controller in controllers.split(","):
                 groups["cgroup"] = Path(group)
 
     for line in _read_text(PROC_SELF / "mountinfo").splitlines():
@@ -34,15 +34,20 @@ def _cpu_cgroup_mounts():
         if len(fields) < 5 or len(fs_fields) < 3:
             continue
         fs_type, _, options = fs_fields[:3]
-        if fs_type not in groups or (fs_type == "cgroup" and "cpu" not in options.split(",")):
+        if fs_type not in groups or (fs_type == "cgroup" and controller not in options.split(",")):
             continue
         root, mountpoint = _mount_path(fields[3]), _mount_path(fields[4])
         try:
             relative = groups[fs_type].relative_to(root)
         except ValueError:
             continue
-        if ".." not in relative.parts:
-            yield mountpoint / relative, mountpoint, fs_type == "cgroup2"
+        if ".." in relative.parts:
+            continue
+        group = mountpoint / relative
+        for directory in (group, *group.parents):
+            yield directory, fs_type == "cgroup2"
+            if directory == mountpoint:
+                break
 
 
 def available_cpu_threads() -> int:
@@ -53,19 +58,37 @@ def available_cpu_threads() -> int:
         affinity = os.cpu_count()
     threads = affinity or 1
 
-    for group, mountpoint, unified in _cpu_cgroup_mounts():
-        for directory in (group, *group.parents):
-            if unified:
-                values = _read_text(directory / "cpu.max").split()
-            else:
-                values = [_read_text(directory / name) for name in ("cpu.cfs_quota_us", "cpu.cfs_period_us")]
-            try:
-                quota, period = map(int, values)
-            except ValueError:
-                pass  # Missing, malformed or unlimited quota.
-            else:
-                if quota > 0 and period > 0:
-                    threads = min(threads, max(1, quota // period))
-            if directory == mountpoint:
-                break
+    for directory, unified in _cgroup_paths("cpu"):
+        if unified:
+            values = _read_text(directory / "cpu.max").split()
+        else:
+            values = [_read_text(directory / name) for name in ("cpu.cfs_quota_us", "cpu.cfs_period_us")]
+        try:
+            quota, period = map(int, values)
+        except ValueError:
+            continue  # Missing, malformed or unlimited quota.
+        if quota > 0 and period > 0:
+            threads = min(threads, max(1, quota // period))
     return threads
+
+
+def available_memory_bytes() -> int | None:
+    """Return the smallest visible memory limit or physical memory size."""
+    available = None
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            available = pages * page_size
+    except (AttributeError, OSError, ValueError):
+        pass
+
+    for directory, unified in _cgroup_paths("memory"):
+        name = "memory.max" if unified else "memory.limit_in_bytes"
+        try:
+            limit = int(_read_text(directory / name))
+        except ValueError:
+            continue
+        if limit >= 0:
+            available = limit if available is None else min(available, limit)
+    return available

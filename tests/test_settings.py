@@ -14,17 +14,25 @@ def cpu_cgroup_files(tmp_path, monkeypatch):
     monkeypatch.setattr("app.cpu_resources.PROC_SELF", proc)
     monkeypatch.setenv("DEVICE", "cpu")
     monkeypatch.delenv("CPU_THREADS", raising=False)
+    monkeypatch.delenv("CPU_WORKERS", raising=False)
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(32)), raising=False)
+    actual_sysconf = os.sysconf
+    memory = {"SC_PHYS_PAGES": 64 * 2**30 // 4096, "SC_PAGE_SIZE": 4096}
+    monkeypatch.setattr(os, "sysconf", lambda key: memory[key] if key in memory else actual_sysconf(key))
     return proc, mount
 
 
-@pytest.mark.parametrize(("quota", "threads"), [(400000, 4), (800000, 8), (1600000, 16), (250000, 2), (50000, 1)])
-def test_cpu_threads_follow_pod_quota(cpu_cgroup_files, quota, threads):
+@pytest.mark.parametrize(("quota", "workers", "threads"), [
+    (50000, 1, 1), (250000, 1, 2), (400000, 1, 4), (750000, 1, 4),
+    (800000, 2, 4), (1600000, 4, 4), (3200000, 8, 4),
+])
+def test_cpu_concurrency_follows_pod_quota(cpu_cgroup_files, quota, workers, threads):
     proc, mount = cpu_cgroup_files
     (proc / "cgroup").write_text("0::/\n")
     (proc / "mountinfo").write_text(f"31 22 0:28 / {mount} ro - cgroup2 cgroup rw\n")
     (mount / "cpu.max").write_text(f"{quota} 100000\n")
-    assert Settings.from_env().cpu_threads == threads
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (workers, threads)
 
 
 def test_cpu_threads_use_tighter_ancestor_quota_or_affinity(cpu_cgroup_files, monkeypatch):
@@ -36,9 +44,11 @@ def test_cpu_threads_use_tighter_ancestor_quota_or_affinity(cpu_cgroup_files, mo
     (child / "cpu.max").write_text("1600000 100000\n")
     (child.parent / "cpu.max").write_text("800000 100000\n")
     monkeypatch.setenv("CPU_THREADS", "auto")
-    assert Settings.from_env().cpu_threads == 8
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (2, 4)
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0, 2, 4, 6})
-    assert Settings.from_env().cpu_threads == 4
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (1, 4)
 
 
 def test_cpu_threads_read_v1_cpu_controller(cpu_cgroup_files):
@@ -49,7 +59,8 @@ def test_cpu_threads_read_v1_cpu_controller(cpu_cgroup_files):
     group.mkdir()
     (group / "cpu.cfs_quota_us").write_text("800000\n")
     (group / "cpu.cfs_period_us").write_text("100000\n")
-    assert Settings.from_env().cpu_threads == 8
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (2, 4)
 
 
 def test_unlimited_or_missing_cgroup_uses_visible_cpus(cpu_cgroup_files, monkeypatch):
@@ -58,19 +69,52 @@ def test_unlimited_or_missing_cgroup_uses_visible_cpus(cpu_cgroup_files, monkeyp
     (proc / "mountinfo").write_text(f"31 22 0:28 / {mount} ro - cgroup2 cgroup rw\n")
     (mount / "cpu.max").write_text("max 100000\n")
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: {1, 2, 3, 4, 5, 6})
-    assert Settings.from_env().cpu_threads == 6
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (1, 4)
     (proc / "cgroup").unlink()
     monkeypatch.delattr(os, "sched_getaffinity")
     monkeypatch.setattr(os, "cpu_count", lambda: 12)
-    assert Settings.from_env().cpu_threads == 12
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (3, 4)
+
+
+def test_auto_workers_use_the_tightest_v2_memory_limit(cpu_cgroup_files, monkeypatch):
+    proc, mount = cpu_cgroup_files
+    (proc / "cgroup").write_text("0::/pod1/container1\n")
+    (proc / "mountinfo").write_text(f"31 22 0:28 / {mount} ro - cgroup2 cgroup rw\n")
+    child = mount / "pod1" / "container1"
+    child.mkdir(parents=True)
+    (child / "cpu.max").write_text("800000 100000\n")
+    (child / "memory.max").write_text("max\n")
+    (child.parent / "memory.max").write_text(f"{6 * 2**30}\n")
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (1, 4)
+
+    monkeypatch.setenv("CPU_WORKERS", "2")
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (2, 4)
+
+
+def test_auto_workers_read_v1_memory_controller(cpu_cgroup_files):
+    proc, mount = cpu_cgroup_files
+    (proc / "cgroup").write_text("4:memory:/kubepods/pod1\n")
+    (proc / "mountinfo").write_text(f"31 22 0:28 /kubepods {mount} ro - cgroup cgroup rw,memory\n")
+    group = mount / "pod1"
+    group.mkdir()
+    (group / "memory.limit_in_bytes").write_text(f"{12 * 2**30}\n")
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (3, 4)
 
 
 def test_cpu_threads_preserve_explicit_override_and_gpu_default(cpu_cgroup_files, monkeypatch):
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(8)))
     monkeypatch.setenv("CPU_THREADS", "3")
-    assert Settings.from_env().cpu_threads == 3
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (2, 3)
     monkeypatch.delenv("CPU_THREADS")
     monkeypatch.setenv("DEVICE", "cuda:0")
-    assert Settings.from_env().cpu_threads == 4
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (1, 4)
 
 
 def test_cpu_workers_split_the_automatic_thread_budget(cpu_cgroup_files, monkeypatch):

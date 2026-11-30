@@ -88,7 +88,7 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
         try:
             engines = await run_in_threadpool(lambda: [engine_factory(settings) for _ in range(settings.cpu_workers)])
             engine = engines[0]
-            if settings.device == "cpu" and settings.cpu_workers > 1:
+            if settings.device == "cpu":
                 logger.info("Started %d CPU inference workers with %d threads each", settings.cpu_workers, settings.cpu_threads)
             application.state.engine = engine
             application.state.store = VoiceprintStore(settings.data_dir / "voiceprints", engine.model_id)

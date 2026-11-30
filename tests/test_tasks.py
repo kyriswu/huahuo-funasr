@@ -45,18 +45,28 @@ def hold_inference_engine(manager):
         manager.inference_pool.put_nowait(engine)
 
 
-def test_cpu_workers_process_tasks_concurrently_with_distinct_engines(tmp_path, audio_bytes):
+def test_auto_cpu_workers_process_tasks_concurrently_with_distinct_engines(tmp_path, audio_bytes, monkeypatch):
+    monkeypatch.setenv("DEVICE", "cpu")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("API_TOKEN", raising=False)
+    monkeypatch.delenv("CPU_WORKERS", raising=False)
+    monkeypatch.delenv("CPU_THREADS", raising=False)
+    monkeypatch.setattr("app.settings.available_cpu_threads", lambda: 8)
+    monkeypatch.setattr("app.settings.available_memory_bytes", lambda: 8 * 2**30)
     barrier = threading.Barrier(2, timeout=5)
     assigned_engines = []
 
     class ParallelEngine(FakeEngine):
+        def __init__(self, settings):
+            super().__init__(settings)
+            assert settings.cpu_threads == 4
+
         def transcribe(self, clip, speaker_count, records, threshold):
             assigned_engines.append(self)
             barrier.wait()
             return {"text": str(speaker_count)}
 
-    settings = Settings(data_dir=tmp_path, device="cpu", cpu_workers=2, cpu_threads=1)
-    with TestClient(create_app(settings, ParallelEngine)) as client:
+    with TestClient(create_app(engine_factory=ParallelEngine)) as client:
         tasks = [submit(client, audio_bytes, speaker_count=str(count)) for count in (1, 2)]
         for count, task_id in enumerate(tasks, 1):
             assert wait_status(client, task_id)["status"] == "succeeded"

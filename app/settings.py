@@ -3,11 +3,14 @@ import os
 from pathlib import Path
 import re
 
-from app.cpu_resources import available_cpu_threads
+from app.cpu_resources import available_cpu_threads, available_memory_bytes
 
 
 MAX_TRANSCRIPTION_SECONDS = 6 * 60 * 60
 DEFAULT_MAX_UPLOAD_MB = 1024
+DEFAULT_CPU_THREADS = 4
+# Each CPU worker loads its own models. Leave room for initialization and inference.
+AUTO_WORKER_MEMORY_BYTES = 4 * 2**30
 
 
 @dataclass(frozen=True)
@@ -17,7 +20,7 @@ class Settings:
     data_dir: Path = Path("/data")
     device: str = "cuda:0"
     api_token: str = ""
-    cpu_threads: int = 4
+    cpu_threads: int = DEFAULT_CPU_THREADS
     max_upload_mb: int = DEFAULT_MAX_UPLOAD_MB
     max_audio_seconds: int = MAX_TRANSCRIPTION_SECONDS
     max_voiceprint_seconds: int = 120
@@ -72,20 +75,33 @@ class Settings:
         if checkpoint_mmap not in {"0", "1"}:
             raise ValueError("MODEL_CHECKPOINT_MMAP must be 0 or 1")
         device = os.getenv("DEVICE", "cuda:0")
-        cpu_workers = int(os.getenv("CPU_WORKERS", "1"))
-        cpu_threads = os.getenv("CPU_THREADS", "auto" if device == "cpu" else "4")
-        if cpu_threads == "auto":
+        workers_setting = os.getenv("CPU_WORKERS", "auto" if device == "cpu" else "1")
+        threads_setting = os.getenv("CPU_THREADS", "auto" if device == "cpu" else str(DEFAULT_CPU_THREADS))
+        auto_workers = device == "cpu" and workers_setting == "auto"
+        cpu_workers = 1 if workers_setting == "auto" else int(workers_setting)
+        cpu_threads = DEFAULT_CPU_THREADS if threads_setting == "auto" else int(threads_setting)
+        if cpu_threads < 1:
+            raise ValueError("CPU_THREADS must be positive")
+        if auto_workers or threads_setting == "auto":
             budget = available_cpu_threads()
-            if cpu_workers > budget:
-                raise ValueError(f"CPU_WORKERS exceeds the available CPU budget ({budget})")
-            cpu_threads = budget // max(1, cpu_workers)
+            if auto_workers:
+                cpu_workers = max(1, budget // cpu_threads)
+                if cpu_workers > 1:
+                    memory = available_memory_bytes()
+                    if memory is not None:
+                        cpu_workers = min(cpu_workers, max(1, memory // AUTO_WORKER_MEMORY_BYTES))
+            if threads_setting == "auto":
+                if cpu_workers > budget:
+                    raise ValueError(f"CPU_WORKERS exceeds the available CPU budget ({budget})")
+                threads_per_worker = budget // max(1, cpu_workers)
+                cpu_threads = min(DEFAULT_CPU_THREADS, threads_per_worker) if device == "cpu" else threads_per_worker
         return cls(
             model_root=Path(os.getenv("MODEL_ROOT", "/opt/models")),
             model_lock=Path(os.getenv("MODEL_LOCK", "/opt/app/model-lock.json")),
             data_dir=Path(os.getenv("DATA_DIR", "/data")),
             device=device,
             api_token=os.getenv("API_TOKEN", ""),
-            cpu_threads=int(cpu_threads),
+            cpu_threads=cpu_threads,
             cpu_workers=cpu_workers,
             max_upload_mb=int(os.getenv("MAX_UPLOAD_MB", str(DEFAULT_MAX_UPLOAD_MB))),
             max_audio_seconds=int(os.getenv("MAX_AUDIO_SECONDS", str(MAX_TRANSCRIPTION_SECONDS))),

@@ -33,19 +33,21 @@ docker buildx build --platform linux/arm64 --build-arg BUILD_PROFILE=cpu --targe
 
 ### CPU Pod 配额
 
-同一个 CPU 镜像可部署到不同规格的 Pod。容器启动时按可见的 cgroup CPU 配额和进程可用核心数取较小值。仅设置 `resources.limits.cpu` 时，默认单路推理自动使用检测到的线程预算。小数配额向下取整，最少 1 个线程。
+同一个 CPU 镜像可部署到不同规格的 Pod。启动时取可见的 cgroup CPU 配额与进程可用核数的较小值，小数配额向下取整。默认每路使用 4 个推理线程，每满 4 核开一路。少于 4 核时开一路，按可用核数分配线程，至少 1 个线程。
 
 ```yaml
 resources:
   requests:
     cpu: "8"
+    memory: 12Gi
   limits:
     cpu: "8"
+    memory: 12Gi
 ```
 
-`requests.cpu` 用于调度。没有可见的 CPU 配额时，服务使用进程可用核心数。调整 Pod 规格后，服务将在下次启动时重新检测。Pod 启动日志会显示实际线程数。
+内存充足时，4、8、16、32 核分别开 1、2、4、8 路。每路加载独立模型，自动配置按每路 4 GiB 估算内存预算，受可见的 cgroup 内存上限和机器内存限制，至少保留一路。例如 8 核、6 GiB 时会开一路。用业务中最长的录音验证实际内存峰值。
 
-有转写积压时，可设置 `CPU_WORKERS=2` 并行处理两份音频。`CPU_THREADS=auto` 会将 CPU 预算均分给各路，整数值表示每路的线程数。每路加载独立模型，按代表性最长录音和 Pod 内存限额验证峰值内存。异步任务仍由同一个 FastAPI 进程管理，结果和 ACK 均通过原接口读取。
+`requests.cpu` 用于调度。没有可见的 CPU 配额时，服务使用进程可用核心数。调整 Pod 规格后，服务将在下次启动时重新检测，日志会显示推理路数和线程数。可用 `CPU_WORKERS` 或 `CPU_THREADS` 的整数值手动调整。指定线程数并保持自动路数时，服务按指定线程数计算每路所需的 CPU 预算。异步任务由同一个 FastAPI 进程管理。
 
 在与服务同规格的测试容器中，用同一段业务音频比较线程数和并行路数。脚本先预热再计时，输出每秒处理的音频秒数、推理耗时中位数、平均使用的 CPU 核数和进程峰值内存。`--file` 省略时使用镜像内公开的双人音频。计时范围包含语音活动检测、转写、说话人分段和标点。
 
@@ -56,7 +58,7 @@ done
 python -m scripts.benchmark_cpu --workers 2 --threads 1 --file /data/sample.wav
 ```
 
-打开 `http://127.0.0.1:8000/docs`，点击 **Authorize** 填入 token。默认单进程、单推理任务。忙时返回 429 和 `Retry-After: 2`。扩容时增加服务实例。
+打开 `http://127.0.0.1:8000/docs`，点击 **Authorize** 填入 token。同步接口忙时返回 429 和 `Retry-After: 2`。
 
 ## 异步转写、回调与 ACK
 
@@ -221,8 +223,8 @@ python3 -m venv .venv-deploy
 | `DEVICE` | CPU 镜像为 `cpu`，GPU 镜像为 `cuda:0` | 决定模型使用的设备 |
 | `API_TOKEN` | 空 | 非空时 `/v1/*` 要求 Bearer token；探针不鉴权 |
 | `DATA_DIR` | `/data` | 声纹目录的父目录 |
-| `CPU_THREADS` | CPU 镜像为 `auto`，GPU 镜像为 `4` | 每路推理和聚类的 CPU 线程数，接受 `auto` 或正整数 |
-| `CPU_WORKERS` | `1` | 同时推理的路数。CPU 镜像支持多路，每路加载独立模型 |
+| `CPU_THREADS` | CPU 镜像为 `auto`，GPU 镜像为 `4` | 每路推理和聚类的 CPU 线程数。CPU 用 `auto` 时每路最多 4 个线程，也可指定正整数 |
+| `CPU_WORKERS` | CPU 镜像为 `auto`，GPU 镜像为 `1` | 同时推理的路数。CPU 的 `auto` 根据核数和内存计算，正整数可覆盖自动路数 |
 | `METRICS_PORT` | 空 | 独立的 Prometheus 抓取端口，ASK 验证使用 `9464` |
 | `MODEL_CHECKPOINT_MMAP` | `0` | `0` 为常规加载，`1` 为实验模式，对兼容 ZIP 格式的 ASR 和标点权重启用内存映射 |
 | `BATCH_SIZE_S` | `120` | ASR 动态组批总音频秒数，显存不足时减小 |
