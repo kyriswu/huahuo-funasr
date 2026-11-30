@@ -191,7 +191,7 @@ sudo chown 10001:10001 /mnt/nas/funasr
 
 ## 发布到 ACR 并用于 ECI
 
-`SenseVoiceSmall CPU` 工作流在主分支推送或手动触发时发布 ARM64 CPU 镜像。部署时从运行摘要获取 `FUNASR_IMAGE`。 [发布流程与手动构建](docs/ask.md#镜像发布) · [历史异步版](docs/release-acr-20261114.md) · [历史初版](docs/release-acr-20261112.md)
+`SenseVoiceSmall CPU` 工作流在主分支推送时发布 AMD64 和 ARM64 CPU 镜像。手动触发可选择架构。部署时按节点架构从运行摘要获取 `FUNASR_IMAGE`。 [发布流程与手动构建](docs/ask.md#镜像发布) · [历史异步版](docs/release-acr-20261114.md) · [历史初版](docs/release-acr-20261112.md)
 
 手动发布时，使用部署环境可通过 VPC 访问的同地域 ACR 仓库和新的标签。将下例中的 `funasr-eci:sensevoicesmall-cpu` 替换为待发布的本地镜像标签。
 

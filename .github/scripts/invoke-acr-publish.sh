@@ -13,6 +13,7 @@ instance=${FUNASR_NODE01_INSTANCE_ID:?}
 command=${FUNASR_NODE01_PUBLISH_COMMAND_ID:?}
 region=${ACR_REGION:?}
 profile=${FUNASR_BUILD_PROFILE:?}
+arch=${FUNASR_BUILD_ARCH:-arm64}
 registry=huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com
 repository=${ACR_REPOSITORY:-}
 repository_pattern='[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*'
@@ -20,17 +21,18 @@ repository_pattern='[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*'
 [[ "$sha" =~ ^[0-9a-f]{40}$ && "$run_id" =~ ^[0-9]+$ && "$run_attempt" =~ ^[0-9]+$ &&
    "$instance" == i-2zeaydxol26pp3dxg1ak && "$command" =~ ^c-[a-zA-Z0-9]+$ &&
    "$region" == cn-beijing && "${ACR_HOST:-$registry}" == "$registry" &&
-   "$profile" == cpu &&
+   "$profile" == cpu && ( "$arch" == amd64 || "$arch" == arm64 ) &&
    ( -z "$repository" || "$repository" =~ ^$repository_pattern$ ) ]] ||
     fail 'Invalid Node01 ACR publish configuration'
 : "${ALIBABA_CLOUD_SECURITY_TOKEN:?Temporary Alibaba Cloud credentials are required}"
 
-client_token="funasr-$run_id-$run_attempt-$profile"
+client_token="funasr-$run_id-$run_attempt-$profile-$arch"
 # The fixed command reads these tags with its trusted invocation ID.
 if ! invoke_id=$(timeout -k 5s 30s aliyun ecs InvokeCommand --region "$region" --RegionId "$region" \
     --InstanceId.1 "$instance" --CommandId "$command" --Username root \
     --Tag.1.Key funasr-source-sha --Tag.1.Value "$sha" \
     --Tag.2.Key funasr-build-profile --Tag.2.Value "$profile" \
+    --Tag.3.Key funasr-build-arch --Tag.3.Value "$arch" \
     --ClientToken "$client_token" --RepeatMode Once --Timeout 4500 --retry-count 0 --yes \
     2>/dev/null | jq -er '.InvokeId' 2>/dev/null); then
     fail 'Could not start the fixed Node01 ACR publish command'
@@ -59,16 +61,19 @@ while (( SECONDS < deadline )); do
         case "$(jq -r '.InvocationStatus' <<< "$item")" in
             Pending|Running|Stopping) ;;
             Success)
-                if ! image=$(jq -er --arg profile "$profile" '
+                if ! image=$(jq -er --arg profile "$profile" --arg arch "$arch" '
+                    def values($key):
+                        map(select(startswith($key)) | ltrimstr($key));
                     def receipt($key):
-                        map(select(startswith($key)))
-                        | select(length == 1) | first | ltrimstr($key);
+                        values($key) | select(length == 1) | first;
                     select(.ExitCode == 0 and ((.Dropped // 0) == 0))
                     | .Output | split("\n") | map(sub("\r$"; ""))
                     | select(receipt("FUNASR_BUILD_PROFILE=") == $profile)
+                    | select(values("FUNASR_BUILD_ARCH=") == [$arch]
+                             or ($arch == "arm64" and values("FUNASR_BUILD_ARCH=") == []))
                     | receipt("FUNASR_IMAGE=")
                 ' <<< "$item" 2>/dev/null); then
-                    fail "Invalid image receipt for Node01 publish invocation $invoke_id"
+                    fail "Invalid linux/$arch image receipt for Node01 publish invocation $invoke_id"
                 fi
                 reference=${image#"$registry/"}
                 [[ "$image" == "$registry/"* && "$reference" =~ ^$repository_pattern@sha256:[0-9a-f]{64}$ &&

@@ -34,17 +34,19 @@ invocation=$("$aliyun" ecs DescribeInvocations --region "$region" --RegionId "$r
   --InstanceId "$node" --InvokeId "$invoke_id" --CommandId "$command_id" \
   --RepeatMode Once --IncludeOutput false --MaxResults 2 --retry-count 0 --yes)
 selection=$(jq -er --arg invoke "$invoke_id" --arg command "$command_id" --arg node "$node" '
+  def tags($key): [.Tags.Tag[] | select(.TagKey == $key) | .TagValue];
   def tag($key):
-    [.Tags.Tag[] | select(.TagKey == $key) | .TagValue]
-    | select(length == 1) | first | strings;
+    tags($key) | select(length == 1) | first | strings;
   .Invocations.Invocation | select(length == 1) | first
   | select(.InvokeId == $invoke and .CommandId == $command and .RepeatMode == "Once")
   | select([.InvokeInstances.InvokeInstance[].InstanceId] == [$node])
   | (tag("funasr-source-sha") | select(test("^[0-9a-f]{40}$"))) as $sha
   | (tag("funasr-build-profile") | select(. == "cpu")) as $profile
-  | [$sha, $profile] | @tsv
+  | (tags("funasr-build-arch") | if length == 0 then "arm64" else select(length == 1) | first end
+      | select(. == "amd64" or . == "arm64")) as $arch
+  | [$sha, $profile, $arch] | @tsv
 ' <<< "$invocation")
-IFS=$'\t' read -r sha profile <<< "$selection"
+IFS=$'\t' read -r sha profile arch <<< "$selection"
 
 auth=$("$aliyun" cr GetAuthorizationToken --region "$region" --InstanceId "$acr_id" --ExpiresInHours 2)
 jq -e '.IsSuccess == true and .ExpireTime > (now * 1000)' <<< "$auth" >/dev/null
@@ -62,5 +64,6 @@ unset auth username
 export BUILDX_CONFIG=/root/.docker/buildx
 export HUAHUO_FUNASR_ACR_REPOSITORY=huahuo/huahuo-funasr
 export HUAHUO_FUNASR_ACR_STATE_DIR=$publish_dir/state
-bash "$publish_dir/publish-acr-from-node01.sh" "$sha" "$profile"
+bash "$publish_dir/publish-acr-from-node01.sh" "$sha" "$profile" "$arch"
 printf 'FUNASR_BUILD_PROFILE=%s\n' "$profile"
+printf 'FUNASR_BUILD_ARCH=%s\n' "$arch"

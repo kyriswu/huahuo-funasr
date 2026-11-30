@@ -8,14 +8,15 @@ fail() {
   exit 1
 }
 
-if [[ $# != 2 || ! "$1" =~ ^[0-9a-f]{40}$ || "$2" != cpu ]]; then
-  printf '%s\n' 'Usage: publish-acr-from-node01.sh MAIN_COMMIT_SHA cpu' >&2
+arch=${3-arm64}
+if [[ $# -lt 2 || $# -gt 3 || ! "$1" =~ ^[0-9a-f]{40}$ || "$2" != cpu ||
+      ( "$arch" != amd64 && "$arch" != arm64 ) ]]; then
+  printf '%s\n' 'Usage: publish-acr-from-node01.sh MAIN_COMMIT_SHA cpu [amd64|arm64]' >&2
   exit 2
 fi
 
 sha=$1
 profile=$2
-arch=arm64
 source_url=https://github.com/kyriswu/huahuo-funasr.git
 registry=huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com
 repo_path=${HUAHUO_FUNASR_ACR_REPOSITORY:?Set the authorized ACR namespace/repository on Node01}
@@ -26,7 +27,7 @@ builder=${HUAHUO_FUNASR_BUILDER:-huahuo-funasr}
 # The wrapper can supply private Docker credentials without hiding the host's builder.
 export BUILDX_CONFIG="${BUILDX_CONFIG:-$HOME/.docker/buildx}"
 
-for dependency in git docker flock timeout; do
+for dependency in git docker flock timeout jq; do
   command -v "$dependency" >/dev/null || fail "$dependency is required"
 done
 
@@ -106,7 +107,10 @@ build_image() {
 build_image --output type=cacheonly
 
 verify_main_tip
-build_image --push --tag "$image"
+build_image --provenance=mode=min --push --tag "$image"
 digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image")
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'ACR did not return a canonical image digest'
+docker buildx imagetools inspect --raw "$repository@$digest" |
+  jq -e --arg arch "$arch" '[.manifests[] | select(.platform.os == "linux") | .platform.architecture] == [$arch]' >/dev/null ||
+  fail "ACR manifest did not match linux/$arch"
 printf 'FUNASR_IMAGE=%s@%s\n' "$repository" "$digest" >&3

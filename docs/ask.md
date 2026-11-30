@@ -2,11 +2,11 @@
 
 ## 镜像发布
 
-`SenseVoiceSmall CPU` 工作流在主分支推送或手动触发时发布 Linux ARM64 CPU 镜像。工作流复用 `huahuo-monitor` 的 `github-actions` Provider 和 `github-actions-release` 角色，并调用 Node01 的固定云助手命令，将镜像推送到 `huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com`。 [GitHub Actions 工作流](../.github/workflows/publish-acr.yml)
+`SenseVoiceSmall CPU` 工作流在主分支推送时依次发布 Linux AMD64 和 ARM64 CPU 镜像。手动触发可选择单一架构。工作流复用 `huahuo-monitor` 的 `github-actions` Provider 和 `github-actions-release` 角色，并调用 Node01 的固定云助手命令，将镜像推送到 `huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com`。 [GitHub Actions 工作流](../.github/workflows/publish-acr.yml)
 
 - 共享角色需信任 `repo:kyriswu@5120703/huahuo-funasr@1460054211:ref:refs/heads/main`，并允许调用 FunASR 的固定命令及查询其结果。
-- 发布脚本和云助手命令入口安装在 Node01 的 `/opt/huahuo-funasr-publish/`。固定命令 `c-bj0742lf7bciz28` 从 `funasr-source-sha` 和 `funasr-build-profile` 调用标签读取提交与 `cpu` 参数，由实例角色获取临时凭证推送到 `huahuo/huahuo-funasr`。 [发布脚本](../deploy/publish-acr-from-node01.sh) · [固定命令入口](../deploy/node01-publish-command.sh)
-- GitHub Actions 运行摘要记录 `FUNASR_IMAGE` 固定摘要。两版使用同一模型锁和 BuildKit 模型缓存，构建时核验权重和 PyTorch、TorchAudio wheel 的 SHA-256。可以复用匹配的 Python OCI 缓存及通过 SHA-256 校验的 FunASR 源码包。
+- 发布脚本和云助手命令入口安装在 Node01 的 `/opt/huahuo-funasr-publish/`。启用 AMD64 发布前同步两份脚本，先更新发布脚本，再更新命令入口。固定命令 `c-bj0742lf7bciz28` 从 `funasr-source-sha`、`funasr-build-profile` 和 `funasr-build-arch` 读取提交与构建配置，并使用实例角色临时凭证推送到 `huahuo/huahuo-funasr`。 [发布脚本](../deploy/publish-acr-from-node01.sh) · [固定命令入口](../deploy/node01-publish-command.sh)
+- Node01 根据目标架构核对 ACR manifest。GitHub Actions 在运行摘要中记录各架构的 `FUNASR_IMAGE` 固定摘要。CPU 和 GPU 镜像使用同一模型锁，构建会核验权重及 PyTorch、TorchAudio wheel 的 SHA-256。
 
 | 构建配置 | 本地镜像标签 | 默认设备 | PyTorch 运行时 |
 | --- | --- | --- | --- |
@@ -16,7 +16,8 @@
 在对应架构的机器上可手动构建下列镜像。GPU 镜像使用 Linux amd64 构建环境。
 
 ```bash
-docker buildx build --platform linux/arm64 --build-arg BUILD_PROFILE=cpu --target release --load -t funasr-eci:sensevoicesmall-cpu .
+docker buildx build --platform linux/amd64 --build-arg BUILD_PROFILE=cpu --target release --load -t funasr-eci:sensevoicesmall-cpu-amd64 .
+docker buildx build --platform linux/arm64 --build-arg BUILD_PROFILE=cpu --target release --load -t funasr-eci:sensevoicesmall-cpu-arm64 .
 docker buildx build --platform linux/amd64 --build-arg BUILD_PROFILE=gpu --target release --load -t funasr-eci:sensevoicesmall-gpu .
 ```
 
