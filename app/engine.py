@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 import copy
 import logging
+import re
 import time
 
 import numpy as np
@@ -12,11 +13,12 @@ from app.settings import Settings
 from app.voiceprints import match_voiceprint, normalize
 
 logger = logging.getLogger(__name__)
+SENSEVOICE_TAG = re.compile(r"<\|[^|]*\|>")
 
 
 class SpeechEngine:
     def __init__(self, settings: Settings):
-        # Keep GPU imports in initialization so API tests need no model dependencies.
+        # Keep model imports in initialization so API tests need no model dependencies.
         import torch
         from funasr import AutoModel
 
@@ -24,7 +26,7 @@ class SpeechEngine:
         self.torch = torch
         if settings.device.startswith("cuda"):
             if not torch.cuda.is_available():
-                raise RuntimeError("CUDA is unavailable. Attach an NVIDIA GPU to ECI; DEVICE=cpu is an explicit diagnostic option.")
+                raise RuntimeError("CUDA is unavailable. Attach an NVIDIA GPU or run the CPU image.")
             device = torch.device(settings.device)
             torch.cuda.set_device(device)
             # Check kernel execution as well as driver/device visibility.
@@ -49,6 +51,7 @@ class SpeechEngine:
             actual = getattr(self.pipeline, name)["device"]
             if settings.device.startswith("cuda") and not actual.startswith("cuda"):
                 raise RuntimeError(f"{name} unexpectedly loaded on {actual}")
+        logger.info("Configured %d CPU inference threads for %s", settings.cpu_threads, settings.device)
         logger.info("ASR, VAD, punctuation and speaker models loaded from verified local files")
 
     def embedding(self, clip: AudioClip) -> tuple[np.ndarray, float]:
@@ -95,7 +98,7 @@ class SpeechEngine:
                 batch_size_s=self.settings.batch_size_s,
                 preset_spk_num=speaker_count,
                 return_spk_res=True, return_spk_center=records is not None,
-                sentence_timestamp=True,
+                sentence_timestamp=True, output_timestamp=True, language="zh", use_itn=True,
             )
         raw = results[0] if results else {}
         centers = raw.get("spk_embedding_center")
@@ -113,13 +116,13 @@ class SpeechEngine:
             index = item.get("spk")
             segments.append({
                 "start_ms": int(item["start"]), "end_ms": int(item["end"]),
-                "text": item.get("text", item.get("sentence", "")),
+                "text": SENSEVOICE_TAG.sub("", item.get("text", item.get("sentence", ""))).strip(),
                 "speaker_id": f"speaker_{int(index)}" if index is not None else None,
                 "timestamps_ms": [[int(a), int(b)] for a, b in item.get("timestamp", [])],
             })
         elapsed = time.perf_counter() - started
         return {
-            "text": raw.get("text", ""), "language": "zh",
+            "text": SENSEVOICE_TAG.sub("", raw.get("text", "")).strip(), "language": "zh",
             "duration_seconds": round(clip.duration_seconds, 3),
             "processing_seconds": round(elapsed, 3),
             "timestamps_ms": [[int(a), int(b)] for a, b in raw.get("timestamp", [])],

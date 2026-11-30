@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+from queue import Empty, SimpleQueue
 import random
 import tempfile
 import threading
@@ -55,9 +56,11 @@ class Task:
 
 
 class TaskManager:
-    def __init__(self, settings: Settings, engine, store, inference_lock, metrics, sender=None):
-        self.settings, self.engine, self.store = settings, engine, store
-        self.inference_lock = inference_lock
+    def __init__(self, settings: Settings, engines, store, metrics, sender=None):
+        self.settings, self.store = settings, store
+        self.inference_pool = SimpleQueue()
+        for engine in engines:
+            self.inference_pool.put_nowait(engine)
         self.metrics = metrics
         self.sender = sender or send_callback
         self._condition = threading.Condition()
@@ -68,18 +71,23 @@ class TaskManager:
         self._active = 0
         self._audio_bytes = 0
         self._stopping = False
-        self._inference_thread = threading.Thread(target=self._inference_loop, name="funasr-inference", daemon=True)
+        self._inference_threads = [
+            threading.Thread(target=self._inference_loop, name=f"funasr-inference-{index + 1}", daemon=True)
+            for index in range(len(engines))
+        ]
         self._callback_thread = threading.Thread(target=self._callback_loop, name="funasr-callback", daemon=True)
 
     def start(self):
-        self._inference_thread.start()
+        for thread in self._inference_threads:
+            thread.start()
         self._callback_thread.start()
 
     def close(self):
         with self._condition:
             self._stopping = True
             self._condition.notify_all()
-        self._inference_thread.join()
+        for thread in self._inference_threads:
+            thread.join()
         self._callback_thread.join()
         with self._condition:
             for task in self._tasks.values():
@@ -261,7 +269,7 @@ class TaskManager:
             self._audio_bytes -= task.audio_bytes
             task.audio_bytes = 0
 
-    def _run(self, task: Task) -> tuple[dict | None, dict | None]:
+    def _run(self, task: Task, engine) -> tuple[dict | None, dict | None]:
         try:
             try:
                 assert task.audio is not None
@@ -271,7 +279,7 @@ class TaskManager:
                 self._delete_audio(task)
             records = self.store.records() if task.options["identify_speakers"] else None
             with self.metrics.stage.labels("async", "inference").time():
-                result = self.engine.transcribe(clip, task.options["speaker_count"], records, task.options["threshold"])
+                result = engine.transcribe(clip, task.options["speaker_count"], records, task.options["threshold"])
             return result, None
         except AudioTooLarge as error:
             return None, {"code": "audio_too_large", "message": str(error)}
@@ -315,17 +323,23 @@ class TaskManager:
                 if self._stopping:
                     return
                 task = self._tasks[self._queue.popleft()]
-            while not self.inference_lock.acquire(timeout=0.1):
-                if self._stopping:
-                    return
+            engine = None
+            while not self._stopping:
+                try:
+                    engine = self.inference_pool.get(timeout=0.1)
+                    break
+                except Empty:
+                    continue
+            if engine is None:
+                return
             try:
                 if self._stopping:
                     return
                 with self._condition:
                     task.status, task.started = "running", time.time()
-                result, error = self._run(task)
+                result, error = self._run(task, engine)
             finally:
-                self.inference_lock.release()
+                self.inference_pool.put_nowait(engine)
             self._finish(task, result, error)
             result = error = None
 

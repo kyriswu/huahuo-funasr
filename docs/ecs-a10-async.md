@@ -2,7 +2,7 @@
 
 新接入使用 `POST /v1/tasks` 异步转写，通过签名回调收取结果，或按任务 ID 查询并 ACK。旧同步接口 `POST /v1/transcriptions` 已弃用，保留供现有调用方兼容。单份转写音频默认最多六小时（`21600` 秒），可用 `MAX_AUDIO_SECONDS` 设置更短上限。
 
-请选择包含六小时配置的 `nvidia-modern` 镜像摘要，用于驱动兼容的 A10 整卡。ECS 需要 NVIDIA 驱动和 NVIDIA Container Toolkit，镜像自带 CUDA 运行库。 [镜像发布与 GPU 接入](ask.md#镜像发布) · [2026-11-14 历史发布](release-acr-20261114.md)
+请选择SenseVoiceSmall GPU 镜像摘要，用于驱动兼容的 A10 整卡。ECS 需要 NVIDIA 驱动和 NVIDIA Container Toolkit，镜像自带 CUDA 运行库。 [镜像发布与 GPU 接入](ask.md#镜像发布) · [2026-11-14 历史发布](release-acr-20261114.md)
 
 ## 启动
 

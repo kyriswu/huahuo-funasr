@@ -1,32 +1,62 @@
-# FunASR ECI GPU 离线语音服务
+# FunASR SenseVoiceSmall 离线语音服务
 
-基于 [modelscope/FunASR](https://github.com/modelscope/FunASR) 构建面向阿里云 ECI / ECS Docker 的 Linux amd64 GPU 镜像。ASR、VAD、标点和 CAM++ 模型均内置，推理运行时可以完全断网。支持内存异步任务、带签名的完成回调和显式 ACK；回调需要可访问下游的网络。
+基于 [modelscope/FunASR](https://github.com/modelscope/FunASR) 构建 Linux amd64 和 arm64 的 CPU 镜像，以及 Linux amd64 的 GPU 镜像。两版共用 SenseVoiceSmall、FSMN-VAD、CT-Transformer 标点和 CAM++ 模型，推理可以完全断网。支持内存异步任务、带签名的完成回调和显式 ACK。回调需要能访问下游服务。
 
-默认本地构建使用 CUDA 12.6，ACR 自动发布的 `gpu-standard` 使用 CUDA 12.8。镜像内置 CUDA 运行库、cuBLAS 和 cuDNN，宿主机需兼容的 NVIDIA 驱动和 NVIDIA Container Toolkit。 [A10 24 GB ECS 部署与回调教程](docs/ecs-a10-async.md)
+前期用 CPU 测试。Fun-ASR-Nano 将在后续接入线上 GPU 服务。产品热词留到需求明确后实现。
 
 支持中文文件转写、带时间戳的说话人标注，以及单人声纹注册、1:1 核验和 1:N 识别。`speaker_0` 之类的编号仅在一份录音内有效；启用声纹匹配后，另返回已注册的身份。说话人标注属于 diarization，不输出分离的重叠人声音轨。
 
 ## 构建与启动
 
-完整构建需下载 Python 依赖和约 2.2 GB 模型文件，构建机不需要 GPU。运行需要 NVIDIA GPU 和容器 GPU 支持。默认目标 T4 16 GB，建议容器至少 4 vCPU、12 GiB 内存，并根据长录音压测调整。CUDA 12.6 建议搭配 560 系列或更新的 NVIDIA 驱动。
+完整构建需要下载 Python 依赖和约 2.2 GB 模型文件。本地测试默认走 CPU。使用 Docker 虚拟机时，可从 4 核、8 GiB 内存开始测试。执行以下命令启动服务并检查 `/readyz` 返回 `device: cpu`。
 
 ```bash
-cd /root/funasr-eci
-docker build --platform linux/amd64 -t funasr-eci:gpu .
-
 export API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-docker run -d --name funasr-gpu --gpus all \
-  -p 127.0.0.1:8000:8000 \
-  -e API_TOKEN -e DEVICE=cuda:0 \
-  --mount type=volume,src=funasr-voiceprints,dst=/data \
-  funasr-eci:gpu
-
+docker compose up -d --build --wait --wait-timeout 600
 curl --fail http://127.0.0.1:8000/readyz
 ```
 
-也可 `docker compose up -d --build`，需要支持 `gpus` 配置的 Docker Compose 2.30+。启动时校验全部模型文件，加载成功后 `/readyz` 才返回 200。找不到 GPU 会直接启动失败；诊断时可以显式指定 `DEVICE=cpu`。
+GPU 版使用 CUDA 12.8。宿主机需要兼容的 NVIDIA 驱动、NVIDIA Container Toolkit 和支持 `gpus` 配置的 Docker Compose 2.30+。目标 T4 16 GB，容器建议从 4 vCPU、12 GiB 内存开始压测。 [ECS GPU 部署与回调教程](docs/ecs-a10-async.md)
 
-OpenAPI 文档：`http://127.0.0.1:8000/docs`，点击 **Authorize** 填入 token。默认单进程、单推理任务；忙时返回 429 和 `Retry-After: 2`。不要增加 Uvicorn workers，扩容时增加 GPU 实例。
+```bash
+docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
+```
+
+启动时校验并加载全部模型文件，加载成功后 `/readyz` 返回 200。GPU 版要求 CUDA 可用。
+
+ARM64 测试节点使用对应的 CPU 构建。
+
+```bash
+docker buildx build --platform linux/arm64 --build-arg BUILD_PROFILE=cpu --target release \
+  --load -t funasr-eci:sensevoicesmall-cpu-arm64 .
+```
+
+### CPU Pod 配额
+
+同一个 CPU 镜像可部署到不同规格的 Pod。容器启动时按可见的 cgroup CPU 配额和进程可用核心数取较小值。仅设置 `resources.limits.cpu` 时，默认单路推理自动使用检测到的线程预算。小数配额向下取整，最少 1 个线程。
+
+```yaml
+resources:
+  requests:
+    cpu: "8"
+  limits:
+    cpu: "8"
+```
+
+`requests.cpu` 用于调度。没有可见的 CPU 配额时，服务使用进程可用核心数。调整 Pod 规格后，服务将在下次启动时重新检测。Pod 启动日志会显示实际线程数。
+
+有转写积压时，可设置 `CPU_WORKERS=2` 并行处理两份音频。`CPU_THREADS=auto` 会将 CPU 预算均分给各路，整数值表示每路的线程数。每路加载独立模型，按代表性最长录音和 Pod 内存限额验证峰值内存。异步任务仍由同一个 FastAPI 进程管理，结果和 ACK 均通过原接口读取。
+
+在与服务同规格的测试容器中，用同一段业务音频比较线程数和并行路数。脚本先预热再计时，输出每秒处理的音频秒数、推理耗时中位数、平均使用的 CPU 核数和进程峰值内存。`--file` 省略时使用镜像内公开的双人音频。计时范围包含语音活动检测、转写、说话人分段和标点。
+
+```bash
+for threads in 1 2 4; do
+  python -m scripts.benchmark_cpu --threads "$threads" --file /data/sample.wav
+done
+python -m scripts.benchmark_cpu --workers 2 --threads 1 --file /data/sample.wav
+```
+
+打开 `http://127.0.0.1:8000/docs`，点击 **Authorize** 填入 token。默认单进程、单推理任务。忙时返回 429 和 `Retry-After: 2`。扩容时增加服务实例。
 
 ## 异步转写、回调与 ACK
 
@@ -111,13 +141,13 @@ curl --fail -X DELETE http://127.0.0.1:8000/v1/voiceprints/zhangsan \
 | 组件 | 固定来源 / 版本 |
 | --- | --- |
 | FunASR | [be264e9](https://github.com/modelscope/FunASR/commit/be264e9382b4fef735536f3d278ee14514098a1a)，包版本 1.4.25 |
-| PyTorch / torchaudio | 2.8.0 + CUDA 12.6 |
-| ASR | [SeACo-Paraformer](https://modelscope.cn/models/iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch)，v2.0.9 |
+| PyTorch / torchaudio | 2.8.0 + CPU 或 CUDA 12.8 |
+| ASR | [SenseVoiceSmall](https://modelscope.cn/models/iic/SenseVoiceSmall)，`7bf452403abd7353a300cd760f7adae7701c92c1` |
 | VAD | [FSMN-VAD](https://modelscope.cn/models/iic/speech_fsmn_vad_zh-cn-16k-common-pytorch)，v2.0.4 |
 | 标点 | [CT-Transformer 中英标点](https://modelscope.cn/models/iic/punc_ct-transformer_cn-en-common-vocab471067-large)，v2.0.4 |
 | 声纹 | [CAM++](https://modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common)，v2.0.2，192 维 |
 
-[model-lock.json](model-lock.json) 记录每个文件的大小和 SHA-256，[constraints.txt](constraints.txt) 固定 Python 依赖版本。构建时校验上游源码压缩包和模型；运行时再次校验本地模型，仅传入绝对路径，`disable_update=True`、`trust_remote_code=False`，无运行时下载或 pip 安装。完整 Python 依赖记录保存在镜像的 `/opt/python-environment.txt`，上游来源记录位于 `/opt/funasr-upstream.json`。
+[model-lock.json](model-lock.json) 记录每个文件的大小和 SHA-256。[constraints.txt](constraints.txt) 固定共享 Python 依赖，[constraints-cu128.txt](constraints-cu128.txt) 固定 GPU 扩展依赖。构建时校验上游源码压缩包和模型，运行时再次校验本地模型并设置 `disable_update=True` 和 `trust_remote_code=False`。完整 Python 依赖记录保存在镜像的 `/opt/python-environment.txt`，上游来源记录位于 `/opt/funasr-upstream.json`。
 
 FunASR 代码遵循上游 MIT 许可；模型使用和再分发遵循各模型卡中的条款。模型卡和公开示例录音保留在镜像对应的模型目录中。
 
@@ -136,23 +166,21 @@ sudo chown 10001:10001 /mnt/nas/funasr
 
 ## 发布到 ACR 并用于 ECI
 
-主分支通过 `gpu-standard` 工作流自动发布 GPU 标准版到北京内网 ACR。部署时从运行摘要获取 `FUNASR_IMAGE`。标准版的 Node01 构建配置为 `nvidia-modern`。A10 1/12 可继续手动构建 `a10-2gb`，或使用兼容的已发布镜像摘要。 [发布流程与手动构建](docs/ask.md#镜像发布) · [2026-11-14 异步版](docs/release-acr-20261114.md) · [2026-11-12 初版](docs/release-acr-20261112.md)
+`SenseVoiceSmall CPU` 工作流在主分支推送或手动触发时发布 ARM64 CPU 镜像。部署时从运行摘要获取 `FUNASR_IMAGE`。 [发布流程与手动构建](docs/ask.md#镜像发布) · [历史异步版](docs/release-acr-20261114.md) · [历史初版](docs/release-acr-20261112.md)
 
-自动发布复用以固定摘要引用的已验证运行时，只追加应用和脚本层。独立完整构建 `nvidia-modern` 时使用 `--target ask-release-full`。 [完整构建命令](docs/ask.md#镜像发布)
-
-手动发布时，使用部署环境可通过 VPC 访问的同地域 ACR 仓库和新的标签。将下例中的 `funasr-eci:gpu` 替换为待发布的本地镜像标签。
+手动发布时，使用部署环境可通过 VPC 访问的同地域 ACR 仓库和新的标签。将下例中的 `funasr-eci:sensevoicesmall-cpu` 替换为待发布的本地镜像标签。
 
 ```bash
 export ACR_REGISTRY=huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com
 export ACR_IMAGE="$ACR_REGISTRY/huahuo/huahuo-funasr:替换为发布标签"
 docker login "$ACR_REGISTRY"
-docker tag funasr-eci:gpu "$ACR_IMAGE"
+docker tag funasr-eci:sensevoicesmall-cpu "$ACR_IMAGE"
 docker push "$ACR_IMAGE"
 ```
 
 部署时优先使用推送后得到的 `仓库@sha256:...` digest。ECI 需要拉取镜像所需的 ACR 访问能力，**语音服务本身无需公网**；NAS 同样需要 VPC 内可达。
 
-下方 ECI/ACK 配置使用初版的固定摘要。包含六小时转写上限的版本请使用对应的镜像摘要。 [A10 ECS 异步部署](docs/ecs-a10-async.md)
+下方 ECI/ACK 示例面向 GPU 部署，填写 SenseVoiceSmall GPU 镜像的发布摘要。 [A10 ECS 异步部署](docs/ecs-a10-async.md)
 
 直接创建 ECI 的请求生成器（不会创建云资源）：
 
@@ -160,7 +188,7 @@ docker push "$ACR_IMAGE"
 export ECI_REGION_ID=cn-beijing
 export ECI_VSWITCH_ID=vsw-替换
 export ECI_SECURITY_GROUP_ID=sg-替换
-export ECI_IMAGE=huahuo-docker-hub-registry.cn-beijing.cr.aliyuncs.com/ai_service/funasr-eci@sha256:1434d95d42806a9e748b7bd7dd2272740e8963d0d0823f0c089edea39bc68f60
+export ECI_IMAGE="$FUNASR_IMAGE"
 export ECI_NAS_SERVER=替换.nas.aliyuncs.com
 export ECI_NAS_PATH=/funasr
 # API_TOKEN 沿用前面生成的值。
@@ -180,9 +208,9 @@ python3 -m venv .venv-deploy
 .venv-deploy/bin/python scripts/create_eci.py artifacts/eci-request.json --apply
 ```
 
-ACK / ACK Serverless 的 ECI 虚拟节点示例使用历史镜像摘要。部署当前版本时填写对应摘要，并配置 NAS PVC 和 Secret。示例以 ClusterIP 提供服务，可经 VPC 内网或网关访问 8000 端口。 [ECI Pod 清单](deploy/ack-eci-pod.yaml)
+部署 ACK / ACK Serverless 时，在 ECI 虚拟节点示例中填写 GPU 镜像摘要，并配置 NAS PVC 和 Secret。示例以 ClusterIP 提供服务，可经 VPC 内网或网关访问 8000 端口。 [ECI Pod 清单](deploy/ack-eci-pod.yaml)
 
-A10 1/12 的手动构建、按需启停和 Prometheus 验收见 [ASK GPU 验证](docs/ask.md)。
+整卡接入、按需启停和 Prometheus 验收见 [ASK GPU 验证](docs/ask.md)。
 
 镜像内的 Docker HEALTHCHECK 主要用于本机。ECI/ACK 使用示例中的 `/healthz` 和 `/readyz`。首次启动给模型校验和加载预留时间，长音频提交需要客户端与网关允许相应的请求体大小和上传耗时。
 
@@ -190,10 +218,11 @@ A10 1/12 的手动构建、按需启停和 Prometheus 验收见 [ASK GPU 验证]
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `DEVICE` | `cuda:0` | 默认必须有 GPU；`cpu` 为显式诊断模式 |
+| `DEVICE` | CPU 镜像为 `cpu`，GPU 镜像为 `cuda:0` | 决定模型使用的设备 |
 | `API_TOKEN` | 空 | 非空时 `/v1/*` 要求 Bearer token；探针不鉴权 |
 | `DATA_DIR` | `/data` | 声纹目录的父目录 |
-| `CPU_THREADS` | `4` | 推理和聚类 CPU 线程数 |
+| `CPU_THREADS` | CPU 镜像为 `auto`，GPU 镜像为 `4` | 每路推理和聚类的 CPU 线程数，接受 `auto` 或正整数 |
+| `CPU_WORKERS` | `1` | 同时推理的路数。CPU 镜像支持多路，每路加载独立模型 |
 | `METRICS_PORT` | 空 | 独立的 Prometheus 抓取端口，ASK 验证使用 `9464` |
 | `MODEL_CHECKPOINT_MMAP` | `0` | `0` 为常规加载，`1` 为实验模式，对兼容 ZIP 格式的 ASR 和标点权重启用内存映射 |
 | `BATCH_SIZE_S` | `120` | ASR 动态组批总音频秒数，显存不足时减小 |
@@ -222,17 +251,17 @@ A10 1/12 的手动构建、按需启停和 Prometheus 验收见 [ASK GPU 验证]
 运行单元和接口检查：
 
 ```bash
-docker build --target test -t funasr-eci:test .
+docker build --platform linux/amd64 --build-arg BUILD_PROFILE=cpu --target test -t funasr-eci:test .
 docker run --rm --network none funasr-eci:test
 ```
 
-断网运行真实 GPU 验收，使用镜像内的公开示例音频，覆盖双说话人转写、正反声纹核验、身份映射、静音处理和服务重启后的声纹持久化：
+以下命令在断网环境用公开示例音频验收 CPU 版，覆盖双说话人转写、正反声纹核验、身份映射、静音处理和重启后的声纹持久化。
 
 ```bash
-docker run --rm --gpus all --network none \
-  --entrypoint python funasr-eci:gpu scripts/offline_smoke.py
+docker run --rm --platform linux/amd64 --network none \
+  --entrypoint python funasr-eci:sensevoicesmall-cpu scripts/offline_smoke.py
 ```
 
-验收脚本在 `/data` 下创建独立临时声纹库，结束后清理，不修改现有注册记录。实际构建、硬件、测试结果及 ECI 验证边界见 [docs/validation.md](docs/validation.md)。
+GPU 验收使用 `funasr-eci:sensevoicesmall-gpu` 并加上 `--gpus all`。验收脚本在 `/data` 下创建并清理独立临时声纹库。
 
-异步版另有 47 项检查、真实 GPU 签名回调/ACK 和 Docker 重启验收，见 [异步版验收记录](docs/validation-async.md)。
+历史发布验收见 [初版验收记录](docs/validation.md) 和 [异步版验收记录](docs/validation-async.md)。

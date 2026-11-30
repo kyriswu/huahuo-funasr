@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager, contextmanager
 import logging
+from queue import Empty
 import secrets
-import threading
 import time
 from typing import Annotated
 
@@ -86,11 +86,14 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
             metrics.listen(settings.metrics_port) if settings.metrics_port is not None else None
         )
         try:
-            engine = await run_in_threadpool(engine_factory, settings)
+            engines = await run_in_threadpool(lambda: [engine_factory(settings) for _ in range(settings.cpu_workers)])
+            engine = engines[0]
+            if settings.device == "cpu" and settings.cpu_workers > 1:
+                logger.info("Started %d CPU inference workers with %d threads each", settings.cpu_workers, settings.cpu_threads)
             application.state.engine = engine
             application.state.store = VoiceprintStore(settings.data_dir / "voiceprints", engine.model_id)
             tasks = application.state.tasks = TaskManager(
-                settings, engine, application.state.store, application.state.inference_lock, metrics, callback_sender,
+                settings, engines, application.state.store, metrics, callback_sender,
             )
             metrics.attach(tasks, engine, settings.device)
             tasks.start()
@@ -109,11 +112,10 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
                 server.server_close()
 
     application = FastAPI(
-        title="FunASR GPU 离线语音服务", version="1.1.0", lifespan=lifespan,
-        description="GPU 离线转写、说话人时间段标注、声纹注册与比对。所有时间戳单位为毫秒；相似度为余弦分数。",
+        title="FunASR SenseVoiceSmall 离线语音服务", version="1.1.0", lifespan=lifespan,
+        description="离线转写、说话人时间段标注、声纹注册与比对。所有时间戳单位为毫秒；相似度为余弦分数。",
     )
     application.state.ready = False
-    application.state.inference_lock = threading.Lock()
     application.add_middleware(RequestGuard, settings=settings)
 
     @application.exception_handler(TaskError)
@@ -169,15 +171,17 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
     def inference_slot(request: Request):
         if not request.app.state.ready:
             raise HTTPException(503, "Models are not ready")
-        if request.app.state.tasks.has_pending_inference():
+        tasks = request.app.state.tasks
+        if tasks.has_pending_inference():
             raise HTTPException(429, "Async inference tasks are queued; retry later", headers={"Retry-After": "2"})
-        lock = request.app.state.inference_lock
-        if not lock.acquire(blocking=False):
+        try:
+            engine = tasks.inference_pool.get_nowait()
+        except Empty:
             raise HTTPException(429, "Inference is busy; retry later", headers={"Retry-After": "2"})
         try:
-            yield request.app.state.engine
+            yield engine
         finally:
-            lock.release()
+            tasks.inference_pool.put_nowait(engine)
 
     def selected_threshold(value):
         return settings.voiceprint_threshold if value is None else value

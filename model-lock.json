@@ -2,13 +2,13 @@
   "schema_version": 1,
   "models": {
     "asr": {
-      "repo": "iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
-      "revision": "v2.0.9",
+      "repo": "iic/SenseVoiceSmall",
+      "revision": "7bf452403abd7353a300cd760f7adae7701c92c1",
       "files": [
         {
           "path": "README.md",
-          "size": 12899,
-          "sha256": "44723036963d5611d6ae0aa4eea82ba491a794cfc146cd004271a0bf27254d8d"
+          "size": 12091,
+          "sha256": "1e9a3ad58f907aeb099a650a2f2565c64f9936820c8654016c3980b767a6407b"
         },
         {
           "path": "am.mvn",
@@ -16,54 +16,39 @@
           "sha256": "29b3c740a2c0cfc6b308126d31d7f265fa2be74f3bb095cd2f143ea970896ae5"
         },
         {
-          "path": "asr_example_hotword.wav",
-          "size": 253642,
-          "sha256": "51792bc95be33075c1a8abb9afb76ad9f72943e84cd723cc8825b2678799b004"
+          "path": "chn_jpn_yue_eng_ko_spectok.bpe.model",
+          "size": 377341,
+          "sha256": "aa87f86064c3730d799ddf7af3c04659151102cba548bce325cf06ba4da4e6a8"
         },
         {
           "path": "config.yaml",
-          "size": 3474,
-          "sha256": "8e77b1c260ace850da67fed908e8ecd4b90b1664a506b45c28c2a3e09fa7ba4e"
+          "size": 1855,
+          "sha256": "f71e239ba36705564b5bf2d2ffd07eece07b8e3f2bbf6d2c99d8df856339ac19"
         },
         {
           "path": "configuration.json",
-          "size": 478,
-          "sha256": "1acac324430b5a4680ef5ee2947575443ab2039a92c8a0551665f6bc9a606b41"
+          "size": 396,
+          "sha256": "02810a7f8e9e8aee10370a265f7e799728ce25b4c00cdbf4602b303ee395a38e"
         },
         {
-          "path": "example/asr_example.wav",
-          "size": 144770,
-          "sha256": "2ffa478de2cd570dd54e8762008cd6bbde9871fd79757f1cdbbec7d6b7b49274"
+          "path": "example/en.mp3",
+          "size": 57441,
+          "sha256": "f10378336a4e584f3f63799e62f99d5add3c2a401b51d3abe7d3a3a82f255ada"
         },
         {
-          "path": "example/hotword.txt",
-          "size": 7,
-          "sha256": "c16dbde81120bb4be3a3a0838ec692da0ab4f0b6503aea9348bf318186e5a452"
-        },
-        {
-          "path": "fig/res.png",
-          "size": 196655,
-          "sha256": "1f59ebc6a86733896b2b84110e2aae5625754382762bf1324e017d89a152c2fb"
-        },
-        {
-          "path": "fig/seaco.png",
-          "size": 170780,
-          "sha256": "6886864eb6bcc6487a17111b5e3353bd72e7c78fda98c27cf47faa35eafbdcaf"
+          "path": "example/zh.mp3",
+          "size": 44973,
+          "sha256": "0e64de19e4ff9a02e682955c9112f32d2317cfdbb5bc2f3504664044c993f195"
         },
         {
           "path": "model.pt",
-          "size": 989763045,
-          "sha256": "3d491689244ec5dfbf9170ef3827c358aa10f1f20e42a7c59e15e688647946d1"
-        },
-        {
-          "path": "seg_dict",
-          "size": 8287834,
-          "sha256": "59a2ef803a3f1648ad03a2e1480db1c1ee0c0d7dc4ef4dbd16cea33944329022"
+          "size": 936291369,
+          "sha256": "833ca2dcfdf8ec91bd4f31cfac36d6124e0c459074d5e909aec9cabe6204a3ea"
         },
         {
           "path": "tokens.json",
-          "size": 93676,
-          "sha256": "2b20c2b12572d682afff84ce1c8d560f67b8b32a4c1f21567411d141ed352127"
+          "size": 352064,
+          "sha256": "a2594fc1474e78973149cba8cd1f603ebed8c39c7decb470631f66e70ce58e97"
         }
       ]
     },

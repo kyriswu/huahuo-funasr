@@ -1,17 +1,19 @@
 services:
   funasr:
-    image: funasr-eci:gpu
+    image: funasr-eci:sensevoicesmall-cpu
+    platform: linux/amd64
     build:
       context: .
       target: production
-    gpus: all
+      args:
+        BUILD_PROFILE: cpu
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      DEVICE: cuda:0
       API_TOKEN: ${API_TOKEN:-}
       BATCH_SIZE_S: ${BATCH_SIZE_S:-120}
-      CPU_THREADS: "4"
+      CPU_THREADS:
+      CPU_WORKERS:
       VOICEPRINT_THRESHOLD: ${VOICEPRINT_THRESHOLD:-0.5}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-1024}
       MAX_AUDIO_SECONDS: ${MAX_AUDIO_SECONDS:-21600}

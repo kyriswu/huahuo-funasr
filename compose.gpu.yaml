@@ -1,0 +1,7 @@
+services:
+  funasr:
+    image: funasr-eci:sensevoicesmall-gpu
+    build:
+      args:
+        BUILD_PROFILE: gpu
+    gpus: all

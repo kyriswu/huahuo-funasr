@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import threading
 import time
@@ -33,6 +34,36 @@ def submit(client, audio, **data):
 
 def acknowledge(client, task_id, event):
     return client.post(f"/v1/tasks/{task_id}/ack", json={"event_id": event["event_id"]})
+
+
+@contextmanager
+def hold_inference_engine(manager):
+    engine = manager.inference_pool.get_nowait()
+    try:
+        yield
+    finally:
+        manager.inference_pool.put_nowait(engine)
+
+
+def test_cpu_workers_process_tasks_concurrently_with_distinct_engines(tmp_path, audio_bytes):
+    barrier = threading.Barrier(2, timeout=5)
+    assigned_engines = []
+
+    class ParallelEngine(FakeEngine):
+        def transcribe(self, clip, speaker_count, records, threshold):
+            assigned_engines.append(self)
+            barrier.wait()
+            return {"text": str(speaker_count)}
+
+    settings = Settings(data_dir=tmp_path, device="cpu", cpu_workers=2, cpu_threads=1)
+    with TestClient(create_app(settings, ParallelEngine)) as client:
+        tasks = [submit(client, audio_bytes, speaker_count=str(count)) for count in (1, 2)]
+        for count, task_id in enumerate(tasks, 1):
+            assert wait_status(client, task_id)["status"] == "succeeded"
+            event = client.get(f"/v1/tasks/{task_id}/result").json()
+            assert event["result"]["text"] == str(count)
+            assert acknowledge(client, task_id, event).status_code == 200
+    assert len(assigned_engines) == 2 and assigned_engines[0] is not assigned_engines[1]
 
 
 def test_status_result_ack_and_audio_lifecycle(tmp_path, audio_bytes, monkeypatch):
@@ -101,7 +132,7 @@ def test_idempotent_retry_works_with_audio_capacity_reserved(tmp_path):
     headers = {"Idempotency-Key": "unsure-202"}
     with TestClient(create_app(settings, FakeEngine)) as client:
         manager = client.app.state.tasks
-        with manager.inference_lock:
+        with hold_inference_engine(manager):
             original = client.post("/v1/tasks", files={"file": ("audio.wav", audio)}, headers=headers)
             assert original.status_code == 202 and manager.capacity_usage() == (1, len(audio))
             duplicate = client.post("/v1/tasks", files={"file": ("audio.wav", audio)}, headers=headers)
@@ -258,18 +289,14 @@ def test_tasks_are_not_restored(tmp_path, audio_bytes):
 
 def test_shutdown_closes_queued_audio_while_inference_is_busy(tmp_path, audio_bytes):
     app = create_app(Settings(data_dir=tmp_path), FakeEngine)
-    try:
-        with TestClient(app) as client:
-            manager = app.state.tasks
-            manager.inference_lock.acquire()
-            task_id = submit(client, audio_bytes)
-            assert client.get(f"/v1/tasks/{task_id}").json()["status"] == "queued"
-            staged = manager._tasks[task_id].audio
-            assert not staged.closed
-        assert staged.closed and manager.capacity_usage()[1] == 0
-    finally:
-        if app.state.inference_lock.locked():
-            app.state.inference_lock.release()
+    with TestClient(app) as client:
+        manager = app.state.tasks
+        manager.inference_pool.get_nowait()
+        task_id = submit(client, audio_bytes)
+        assert client.get(f"/v1/tasks/{task_id}").json()["status"] == "queued"
+        staged = manager._tasks[task_id].audio
+        assert not staged.closed
+    assert staged.closed and manager.capacity_usage()[1] == 0
 
 
 def test_consumed_history_is_bounded_without_expiring_pending_results(tmp_path, audio_bytes):

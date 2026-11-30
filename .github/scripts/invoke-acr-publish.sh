@@ -20,7 +20,7 @@ repository_pattern='[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*'
 [[ "$sha" =~ ^[0-9a-f]{40}$ && "$run_id" =~ ^[0-9]+$ && "$run_attempt" =~ ^[0-9]+$ &&
    "$instance" == i-2zeaydxol26pp3dxg1ak && "$command" =~ ^c-[a-zA-Z0-9]+$ &&
    "$region" == cn-beijing && "${ACR_HOST:-$registry}" == "$registry" &&
-   ( "$profile" == a10-2gb || "$profile" == nvidia-modern ) &&
+   "$profile" == cpu &&
    ( -z "$repository" || "$repository" =~ ^$repository_pattern$ ) ]] ||
     fail 'Invalid Node01 ACR publish configuration'
 : "${ALIBABA_CLOUD_SECURITY_TOKEN:?Temporary Alibaba Cloud credentials are required}"

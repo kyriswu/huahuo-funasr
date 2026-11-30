@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import re
 
+from app.cpu_resources import available_cpu_threads
+
 
 MAX_TRANSCRIPTION_SECONDS = 6 * 60 * 60
 DEFAULT_MAX_UPLOAD_MB = 1024
@@ -36,10 +38,13 @@ class Settings:
     callback_retry_seconds: float = 10.0
     metrics_port: int | None = None
     model_checkpoint_mmap: bool = False
+    cpu_workers: int = 1
 
     def __post_init__(self):
         if not re.fullmatch(r"cpu|cuda(?::\d+)?", self.device):
             raise ValueError("DEVICE must be cpu, cuda, or cuda:N")
+        if self.cpu_workers < 1 or (self.cpu_workers > 1 and self.device != "cpu"):
+            raise ValueError("CPU_WORKERS must be positive and multiple workers require CPU inference")
         if self.metrics_port is not None and not 0 <= self.metrics_port <= 65535:
             raise ValueError("METRICS_PORT must be a valid TCP port")
         for field in (
@@ -66,20 +71,28 @@ class Settings:
         checkpoint_mmap = os.getenv("MODEL_CHECKPOINT_MMAP", "0")
         if checkpoint_mmap not in {"0", "1"}:
             raise ValueError("MODEL_CHECKPOINT_MMAP must be 0 or 1")
-        default_batch_size_s = "10" if os.getenv("FUNASR_BUILD_PROFILE") == "a10-2gb" else "120"
+        device = os.getenv("DEVICE", "cuda:0")
+        cpu_workers = int(os.getenv("CPU_WORKERS", "1"))
+        cpu_threads = os.getenv("CPU_THREADS", "auto" if device == "cpu" else "4")
+        if cpu_threads == "auto":
+            budget = available_cpu_threads()
+            if cpu_workers > budget:
+                raise ValueError(f"CPU_WORKERS exceeds the available CPU budget ({budget})")
+            cpu_threads = budget // max(1, cpu_workers)
         return cls(
             model_root=Path(os.getenv("MODEL_ROOT", "/opt/models")),
             model_lock=Path(os.getenv("MODEL_LOCK", "/opt/app/model-lock.json")),
             data_dir=Path(os.getenv("DATA_DIR", "/data")),
-            device=os.getenv("DEVICE", "cuda:0"),
+            device=device,
             api_token=os.getenv("API_TOKEN", ""),
-            cpu_threads=int(os.getenv("CPU_THREADS", "4")),
+            cpu_threads=int(cpu_threads),
+            cpu_workers=cpu_workers,
             max_upload_mb=int(os.getenv("MAX_UPLOAD_MB", str(DEFAULT_MAX_UPLOAD_MB))),
             max_audio_seconds=int(os.getenv("MAX_AUDIO_SECONDS", str(MAX_TRANSCRIPTION_SECONDS))),
             max_voiceprint_seconds=int(os.getenv("MAX_VOICEPRINT_SECONDS", "120")),
             min_voice_seconds=float(os.getenv("MIN_VOICE_SECONDS", "3")),
             decode_timeout_seconds=int(os.getenv("DECODE_TIMEOUT_SECONDS", "120")),
-            batch_size_s=int(os.getenv("BATCH_SIZE_S", default_batch_size_s)),
+            batch_size_s=int(os.getenv("BATCH_SIZE_S", "120")),
             max_speakers=int(os.getenv("MAX_SPEAKERS", "15")),
             voiceprint_threshold=float(os.getenv("VOICEPRINT_THRESHOLD", "0.5")),
             max_pending_tasks=int(os.getenv("MAX_PENDING_TASKS", "16")),

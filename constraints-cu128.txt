@@ -1,4 +1,4 @@
-# Replaces the torch, torchaudio, CUDA and Triton pins for the nvidia-modern build.
+# Additional PyTorch, CUDA and Triton pins for the GPU build.
 nvidia-cublas-cu12==12.8.4.1
 nvidia-cuda-cupti-cu12==12.8.90
 nvidia-cuda-nvrtc-cu12==12.8.93

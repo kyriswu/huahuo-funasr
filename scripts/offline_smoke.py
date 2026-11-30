@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Exercise real HTTP inference using baked public samples, including a restart.
 
-Run with: docker run --rm --gpus all --network none --entrypoint python IMAGE scripts/offline_smoke.py
+Run with: docker run --rm --network none --entrypoint python IMAGE scripts/offline_smoke.py
+Add --gpus all for a GPU image.
 The script starts its own localhost-only server and cleans up its private test gallery.
 """
 
@@ -109,6 +110,7 @@ def main():
     receiver_thread.start()
     callback_origin = f"http://127.0.0.1:{receiver.server_port}"
     report = {"checks": [], "device": os.getenv("DEVICE", "cuda:0")}
+    task_timeout_seconds = 600 if report["device"] == "cpu" else 120
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -133,13 +135,13 @@ def main():
         return data
 
     def wait_task(task_id, predicate):
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + task_timeout_seconds
         while time.monotonic() < deadline:
             status = request(f"/v1/tasks/{task_id}")
             if predicate(status):
                 return status
             time.sleep(0.05)
-        raise TimeoutError(f"Async task did not reach expected state: {status}")
+        raise TimeoutError(f"Async task did not reach expected state within {task_timeout_seconds}s: {status}")
 
     data_parent = Path(os.getenv("DATA_DIR", "/data"))
     data_parent.mkdir(parents=True, exist_ok=True)
@@ -163,7 +165,8 @@ def main():
                 if child.poll() is not None:
                     raise RuntimeError("Server failed to start:\n" + log_path.read_text()[-12000:])
                 try:
-                    request("/readyz")
+                    ready = request("/readyz")
+                    assert ready["device"] == report["device"], ready
                     return child
                 except (URLError, TimeoutError, ConnectionError):
                     time.sleep(0.5)

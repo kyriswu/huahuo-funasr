@@ -8,13 +8,14 @@ fail() {
   exit 1
 }
 
-if [[ $# != 2 || ! "$1" =~ ^[0-9a-f]{40}$ || ! "$2" =~ ^(a10-2gb|nvidia-modern)$ ]]; then
-  printf '%s\n' 'Usage: publish-acr-from-node01.sh MAIN_COMMIT_SHA a10-2gb|nvidia-modern' >&2
+if [[ $# != 2 || ! "$1" =~ ^[0-9a-f]{40}$ || "$2" != cpu ]]; then
+  printf '%s\n' 'Usage: publish-acr-from-node01.sh MAIN_COMMIT_SHA cpu' >&2
   exit 2
 fi
 
 sha=$1
 profile=$2
+arch=arm64
 source_url=https://github.com/kyriswu/huahuo-funasr.git
 registry=huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com
 repo_path=${HUAHUO_FUNASR_ACR_REPOSITORY:?Set the authorized ACR namespace/repository on Node01}
@@ -72,13 +73,13 @@ node_build_args=(
   --build-arg PIP_TRUSTED_HOST=mirrors.cloud.aliyuncs.com
   --build-arg TORCH_WHEEL_MIRROR=http://mirrors.cloud.aliyuncs.com/pytorch-wheels
 )
-# Use the verified amd64 base cached on Node01 when it matches this commit's Python pin.
+# Use the verified base cached on Node01 when it matches the platform and Python pin.
 python_pin=$(git -C "$workdir" show "$sha:Dockerfile" |
   sed -nE 's/^ARG PYTHON_IMAGE=.*@sha256:([0-9a-f]{64})$/\1/p')
 python_layout=$state_dir/python-oci/$python_pin
-if [[ -n "$python_pin" && -r "$python_layout/amd64-digest" ]]; then
-  python_digest=$(<"$python_layout/amd64-digest")
-  [[ "$python_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'invalid cached amd64 Python digest'
+if [[ -n "$python_pin" && -r "$python_layout/$arch-digest" ]]; then
+  python_digest=$(<"$python_layout/$arch-digest")
+  [[ "$python_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "invalid cached $arch Python digest"
   node_build_args+=(--build-arg PYTHON_IMAGE=funasr-python
     --build-context "funasr-python=oci-layout://$python_layout@$python_digest")
 fi
@@ -90,15 +91,15 @@ if [[ -n "$source_pin" && -r "$source_cache/funasr.tar.gz" ]]; then
 fi
 
 # Include the private temporary directory's suffix to avoid reusing an attempt's tag.
-image=$repository:$profile-$sha-${workdir##*.}
+image=$repository:sensevoicesmall-$profile-$arch-$sha-${workdir##*.}
 deadline=$((SECONDS + 4350))
 build_image() {
   local remaining=$((deadline - SECONDS))
   ((remaining > 0)) || fail 'Node01 build deadline exceeded'
   git -C "$workdir" archive --format=tar "$sha" |
     timeout --signal=INT --kill-after=15s "${remaining}s" \
-    docker buildx build --builder "$builder" --progress=plain --platform linux/amd64 \
-      --build-arg "BUILD_PROFILE=$profile" --target ask-release \
+    docker buildx build --builder "$builder" --progress=plain --platform "linux/$arch" \
+      --build-arg "BUILD_PROFILE=$profile" --target release \
       --label "org.opencontainers.image.revision=$sha" "${node_build_args[@]}" "$@" -
 }
 

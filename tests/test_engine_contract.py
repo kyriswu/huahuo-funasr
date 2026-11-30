@@ -14,8 +14,8 @@ from app.settings import Settings
 def test_sdk_request_options_reset_and_center_label_alignment(vector):
     calls = []
     result = {
-        "text": "你好", "timestamp": [[10, 100], [100, 200]],
-        "sentence_info": [{"text": "你好", "start": 10, "end": 200, "spk": 1}],
+        "text": "<|zh|><|NEUTRAL|>你好", "timestamp": [[10, 100], [100, 200]],
+        "sentence_info": [{"text": "<|Speech|>你好", "start": 10, "end": 200, "spk": 1}],
         "spk_embedding_center": np.stack([np.roll(vector, 1), vector]),
     }
 
@@ -33,6 +33,10 @@ def test_sdk_request_options_reset_and_center_label_alignment(vector):
     engine.transcribe(clip, None, None, 0.5)
     assert calls[0]["preset_spk_num"] == 2 and calls[1]["preset_spk_num"] is None
     assert calls[0]["return_spk_center"] and not calls[1]["return_spk_center"]
+    assert all(call["output_timestamp"] and call["language"] == "zh" for call in calls)
+    assert first["text"] == "你好"
+    assert first["timestamps_ms"] == [[10, 100], [100, 200]]
+    assert first["segments"][0]["text"] == "你好"
     assert first["speakers"][0]["voiceprint"]["speaker_id"] == "alice"
     assert first["segments"][0]["speaker_id"] == "speaker_1"
     assert first["segments"][0]["start_ms"] == 10

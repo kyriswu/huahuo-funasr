@@ -19,7 +19,8 @@ spec:
         app.kubernetes.io/instance: huahuo-funasr-ask-smoke
         alibabacloud.com/eci: "true"
       annotations:
-        k8s.aliyun.com/eci-use-specs: ecs.sgn7i-vws-m2.xlarge
+        k8s.aliyun.com/eci-use-specs: ecs.gn6i-c4g1.xlarge
+        k8s.aliyun.com/eci-gpu-driver-version: tesla=570
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 600
@@ -48,8 +49,6 @@ spec:
           env:
             - name: DEVICE
               value: cuda:0
-            - name: BATCH_SIZE_S
-              value: "10"
             - name: API_TOKEN
               valueFrom:
                 secretKeyRef:

@@ -2,32 +2,27 @@
 
 ## 镜像发布
 
-主分支通过 `gpu-standard` 工作流自动发布 Linux amd64 的 GPU 标准版。工作流复用 `huahuo-monitor` 的 `github-actions` Provider 和 `github-actions-release` 角色。测试通过后，工作流调用 Node01 的 FunASR 固定云助手命令，将镜像推送到 `huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com`。 [GitHub Actions 工作流](../.github/workflows/publish-acr.yml)
+`SenseVoiceSmall CPU` 工作流在主分支推送或手动触发时发布 Linux ARM64 CPU 镜像。工作流复用 `huahuo-monitor` 的 `github-actions` Provider 和 `github-actions-release` 角色，并调用 Node01 的固定云助手命令，将镜像推送到 `huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com`。 [GitHub Actions 工作流](../.github/workflows/publish-acr.yml)
 
 - 共享角色需信任 `repo:kyriswu@5120703/huahuo-funasr@1460054211:ref:refs/heads/main`，并允许调用 FunASR 的固定命令及查询其结果。
-- Node01 的固定命令 `c-bj0742lf7bciz28` 读取 `funasr-source-sha` 和 `funasr-build-profile` 调用标签，使用专用 Buildx 构建器运行 [发布脚本](../deploy/publish-acr-from-node01.sh)，由实例角色获取临时凭证推送 `huahuo/huahuo-funasr`。 [固定命令入口](../deploy/node01-publish-command.sh)
-- GitHub Actions 运行摘要记录可用于部署的 `FUNASR_IMAGE` 固定摘要。CI 继续检查 `a10-2gb` 配置，该版本按需手动构建。
-- 自动发布按镜像摘要复用提交 `9287472` 的已验证运行时，通过 `COPY --link` 追加应用和脚本。CI 核对运行时输入和继承的文件。变更运行时输入或删除继承的应用、脚本文件时，需要完整重建并更新运行时基线。
-- Node01 完整构建使用阿里云镜像站下载构建依赖，并核验 PyTorch 和 TorchAudio wheel 的上游 SHA256。构建时可以复用匹配的 Python OCI 缓存及通过原始 SHA256 校验的 FunASR 源码包。
-- 在同一个 BuildKit 构建器上，两种配置共用模型缓存。下载中断后可以续传，权重的大小及 SHA256 匹配模型清单后才会写入镜像。
+- 发布脚本和云助手命令入口安装在 Node01 的 `/opt/huahuo-funasr-publish/`。固定命令 `c-bj0742lf7bciz28` 从 `funasr-source-sha` 和 `funasr-build-profile` 调用标签读取提交与 `cpu` 参数，由实例角色获取临时凭证推送到 `huahuo/huahuo-funasr`。 [发布脚本](../deploy/publish-acr-from-node01.sh) · [固定命令入口](../deploy/node01-publish-command.sh)
+- GitHub Actions 运行摘要记录 `FUNASR_IMAGE` 固定摘要。两版使用同一模型锁和 BuildKit 模型缓存，构建时核验权重和 PyTorch、TorchAudio wheel 的 SHA-256。可以复用匹配的 Python OCI 缓存及通过 SHA-256 校验的 FunASR 源码包。
 
-| 版本 | Node01 构建配置 | CUDA | 模型与用途 |
+| 构建配置 | 本地镜像标签 | 默认设备 | PyTorch 运行时 |
 | --- | --- | --- | --- |
-| `gpu-mini` | `a10-2gb` | 11.8 | 使用[轻量中文标点模型](../model-lock-punc-small.json)，默认 `BATCH_SIZE_S=10`，面向 A10 1/12 的 2 GB 显存优化。实际显存峰值需按下文验收。 |
-| `gpu-standard` | `nvidia-modern` | 12.8 | 使用[完整生产模型集](../model-lock.json)，保留大型中英标点模型和 FP32，默认 `BATCH_SIZE_S=120`，用于驱动兼容且显存充足的 GPU。 |
+| `cpu` | `sensevoicesmall-cpu` | `cpu` | CPU |
+| `gpu` | `sensevoicesmall-gpu` | `cuda:0` | CUDA 12.8 |
 
-两版均以 `DEVICE=cuda:0` 运行，ASR、VAD、标点和声纹模型都在 GPU 上。CUDA 不可用时启动报错，推理显存耗尽时返回任务错误。
-
-以下命令可分别完整构建两种镜像。A10 1/12 使用 `a10-2gb`。
+在对应架构的机器上可手动构建下列镜像。GPU 镜像使用 Linux amd64 构建环境。
 
 ```bash
-docker buildx build --platform linux/amd64 --build-arg BUILD_PROFILE=a10-2gb --target ask-release --load -t funasr-eci:a10-2gb .
-docker buildx build --platform linux/amd64 --build-arg BUILD_PROFILE=nvidia-modern --target ask-release-full --load -t funasr-eci:nvidia-modern .
+docker buildx build --platform linux/arm64 --build-arg BUILD_PROFILE=cpu --target release --load -t funasr-eci:sensevoicesmall-cpu .
+docker buildx build --platform linux/amd64 --build-arg BUILD_PROFILE=gpu --target release --load -t funasr-eci:sensevoicesmall-gpu .
 ```
 
 ## 内网服务申请 ACS NVIDIA GPU
 
-ACS 整卡优先使用 `gpu-standard` 的发布摘要，按表填写卡型和驱动。表中的较早架构卡型也可使用这一版，首次接入按下文确认显存峰值和真实转写。需要用 `a10-2gb` 处理其他低显存卡型时，先验证 CUDA 11.8 的驱动、GPU 架构和实际显存需求。Blackwell 卡型使用 `gpu-standard` 的 CUDA 12.8。 [NVIDIA CUDA 架构矩阵](https://docs.nvidia.com/datacenter/tesla/drivers/latest/cuda-toolkit-driver-and-architecture-matrix.html)
+ACS 整卡使用 SenseVoiceSmall GPU 镜像的发布摘要。按卡型选择与 CUDA 12.8 兼容的驱动，首次接入后按下文验证显存峰值和真实转写。 [NVIDIA CUDA 架构矩阵](https://docs.nvidia.com/datacenter/tesla/drivers/latest/cuda-toolkit-driver-and-architecture-matrix.html)
 
 | `alibabacloud.com/gpu-model-series` | 架构 | `alibabacloud.com/gpu-driver-version` | 阿里云公开列出的北京可用区 |
 | --- | --- | --- | --- |
@@ -52,17 +47,15 @@ ACS 整卡优先使用 `gpu-standard` 的发布摘要，按表填写卡型和驱
 python -c 'import torch; print(torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0), torch.cuda.get_arch_list())'
 ```
 
-## ECI 2 GB 验证
+## ECI GPU 验证
 
-[验证清单](../deploy/ask-smoke.yaml)为初始副本数为 0 的单副本 Deployment，使用 ECI 专有的 `k8s.aliyun.com/eci-use-specs` 请求 `ecs.sgn7i-vws-m2.xlarge` 的 A10 1/12。该档默认驱动为 GRID 470 / CUDA 11.4，使用 `a10-2gb` 镜像和 `BATCH_SIZE_S=10` 验收 CUDA 启动、转写和显存峰值。 [ASK ECI GPU 规格](https://help.aliyun.com/zh/ack/serverless-kubernetes/user-guide/create-an-eci-pod)
-
-将 `FUNASR_IMAGE` 设置为已有的 `a10-2gb` 镜像摘要，或手动构建后推送到验证集群可访问的仓库并使用其摘要。
+[验证清单](../deploy/ask-smoke.yaml)为初始副本数为 0 的单副本 Deployment，通过 ECI 请求 T4 16 GB 和 Tesla 570 驱动。将 `FUNASR_IMAGE` 设置为验证集群可拉取的 SenseVoiceSmall GPU 镜像摘要。 [ASK ECI GPU 规格](https://help.aliyun.com/zh/ack/serverless-kubernetes/user-guide/create-an-eci-pod)
 
 选择已有的 ASK 验证命名空间和镜像访问权限。复用该命名空间的镜像拉取配置，必要时在 Pod 模板中引用已有的 `imagePullSecrets`。清单从同命名空间的 `huahuo-funasr-ask-smoke` Secret 的 `token` 键读取测试 API token。声纹和任务数据只写入该验证 Pod。
 
 ```bash
 export ASK_NAMESPACE=ns-applications
-export FUNASR_IMAGE=registry.example.invalid/huahuo-funasr:a10-2gb
+export FUNASR_IMAGE=registry.example.invalid/huahuo-funasr:sensevoicesmall-gpu
 
 kubectl config current-context
 kubectl -n "$ASK_NAMESPACE" apply -f deploy/ask-smoke.yaml
