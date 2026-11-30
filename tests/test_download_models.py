@@ -70,14 +70,15 @@ def resume_request(offset, size=len(MODEL_BYTES)):
     return {f"bytes={offset}-", f"bytes={offset}-{size - 1}"}
 
 
-def resumed_response(offset):
+def resumed_response(offset, status=206):
     return Response(
-        MODEL_BYTES[offset:], status=206,
+        MODEL_BYTES[offset:], status=status,
         content_range=f"bytes {offset}-{len(MODEL_BYTES) - 1}/{len(MODEL_BYTES)}",
     )
 
 
-def test_retries_an_interrupted_transfer_from_the_last_written_byte(monkeypatch, tmp_path):
+@pytest.mark.parametrize("range_status", [206, 200])
+def test_retries_an_interrupted_transfer_from_the_last_written_byte(monkeypatch, tmp_path, range_status):
     split = 5
     requests = []
 
@@ -87,14 +88,14 @@ def test_retries_an_interrupted_transfer_from_the_last_written_byte(monkeypatch,
             return Response(MODEL_BYTES[:split], interrupted=True)
         if requests[-1] is None:
             return Response(MODEL_BYTES)
-        return resumed_response(split)
+        return resumed_response(split, status=range_status)
 
     monkeypatch.setattr(download_models, "urlopen", open_model)
 
     output = run_download(monkeypatch, tmp_path)
 
     assert (output / "asr/model.bin").read_bytes() == MODEL_BYTES
-    assert requests[0] is None
+    assert len(requests) == 2 and requests[0] is None
     assert requests[1] in resume_request(split)
 
 

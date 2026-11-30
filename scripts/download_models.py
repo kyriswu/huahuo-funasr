@@ -33,9 +33,11 @@ def transfer(url: str, partial: Path, offset: int, size: int) -> None:
     if offset:
         headers["Range"] = f"bytes={offset}-"
     with urlopen(Request(url, headers=headers), timeout=120) as response:
-        if response.status == 206:
+        content_range = response.headers.get("Content-Range")
+        # ModelScope can return a byte range with status 200.
+        if response.status == 206 or (response.status == 200 and content_range is not None):
             expected_range = f"bytes {offset}-{size - 1}/{size}"
-            if response.headers.get("Content-Range") != expected_range:
+            if content_range != expected_range:
                 raise ValueError(f"Invalid Content-Range for {url}; expected {expected_range}")
             mode = "ab"
         elif response.status == 200:
