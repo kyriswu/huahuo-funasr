@@ -22,9 +22,12 @@ class Metrics:
         ProcessCollector(registry=self.registry)
         self.ready = Gauge("funasr_ready", "Whether FunASR is ready to accept requests.", registry=self.registry)
         self.startup = Gauge("funasr_startup_duration_seconds", "Model and service startup time.", registry=self.registry)
-        self.unconsumed = Gauge("funasr_async_unconsumed_tasks", "Tasks holding a capacity slot.", registry=self.registry)
-        self.audio = Gauge("funasr_async_audio_bytes", "Bytes reserved for staged task audio.", registry=self.registry)
-        self.completed = Counter("funasr_async_tasks_completed", "Terminal async tasks.", ("outcome",), registry=self.registry)
+        self.inference_capacity = Gauge("funasr_inference_capacity", "Inference slots in this process.", registry=self.registry)
+        self.inference_active = Gauge("funasr_inference_active", "Inference requests holding a slot.", registry=self.registry)
+        self.inference_rejected = Counter("funasr_inference_rejected", "Requests rejected because all slots were busy.",
+                                          registry=self.registry)
+        self.unconsumed = Gauge("funasr_async_unconsumed_tasks", "Accepted tasks awaiting result confirmation.",
+                                registry=self.registry)
         self.callback_attempts = Counter(
             "funasr_callback_attempts", "Result delivery attempts.", ("outcome",), registry=self.registry,
         )
@@ -35,9 +38,7 @@ class Metrics:
             buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800), registry=self.registry,
         )
 
-    def attach(self, tasks, engine, device):
-        self.unconsumed.set_function(lambda: tasks.capacity_usage()[0])
-        self.audio.set_function(lambda: tasks.capacity_usage()[1])
+    def attach_engine(self, engine, device):
         torch = getattr(engine, "torch", None)
         if device.startswith("cuda") and torch is not None:
             for name, description, sample in (

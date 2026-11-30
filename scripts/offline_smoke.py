@@ -7,6 +7,7 @@ The script starts its own localhost-only server and cleans up its private test g
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,25 +80,19 @@ def main():
     token = secrets.token_hex(24)
     callback_secret = secrets.token_hex(24)
     deliveries = []
-    callback_errors = []
 
     class CallbackReceiver(BaseHTTPRequestHandler):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            try:
-                stamp, event_id = self.headers["X-FunASR-Timestamp"], self.headers["X-FunASR-Event-Id"]
-                expected = "v1=" + hmac.new(
-                    callback_secret.encode(), stamp.encode() + b"." + event_id.encode() + b"." + body, hashlib.sha256,
-                ).hexdigest()
-                assert hmac.compare_digest(self.headers["X-FunASR-Signature"], expected)
-                assert abs(time.time() - int(stamp)) < 300
-                event = json.loads(body)
-                assert event["event_id"] == event_id and event["result"]["text"].strip()
-                deliveries.append(body)
-                # The first notification fails; the second is accepted only after saving it.
-                self.send_response(503 if len(deliveries) == 1 else 204)
-            except Exception as error:
-                callback_errors.append(type(error).__name__)
+            event = json.loads(body)
+            stamp, event_id = self.headers["X-FunASR-Timestamp"], self.headers["X-FunASR-Event-Id"]
+            signed = f"{stamp}.{event_id}.".encode() + body
+            expected = "v1=" + hmac.new(callback_secret.encode(), signed, hashlib.sha256).hexdigest()
+            if (hmac.compare_digest(self.headers["X-FunASR-Signature"], expected)
+                    and abs(time.time() - int(stamp)) < 300 and event["event_id"] == event_id):
+                deliveries.append((self.path, event))
+                self.send_response(503 if self.path == "/unavailable" else 204)
+            else:
                 self.send_response(400)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -105,12 +100,7 @@ def main():
         def log_message(self, *args):
             pass
 
-    receiver = ThreadingHTTPServer(("127.0.0.1", 0), CallbackReceiver)
-    receiver_thread = threading.Thread(target=receiver.serve_forever, daemon=True)
-    receiver_thread.start()
-    callback_origin = f"http://127.0.0.1:{receiver.server_port}"
     report = {"checks": [], "device": os.getenv("DEVICE", "cuda:0")}
-    task_timeout_seconds = 600 if report["device"] == "cpu" else 120
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -130,29 +120,32 @@ def main():
             with urlopen(operation, timeout=600) as response:
                 status, data = response.status, json.load(response)
         except HTTPError as error:
-            status, data = error.code, json.loads(error.read())
+            with error:
+                status, data = error.code, json.load(error)
         assert status == expected, f"{path}: expected {expected}, got {status}: {data}"
         return data
 
-    def wait_task(task_id, predicate):
-        deadline = time.monotonic() + task_timeout_seconds
+    def wait_for_callback(task_id, callback_status):
+        deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
             status = request(f"/v1/tasks/{task_id}")
-            if predicate(status):
+            if status["callback"]["status"] == callback_status:
+                assert status["callback"]["attempts"] == 1 and "result" not in status
                 return status
-            time.sleep(0.05)
-        raise TimeoutError(f"Async task did not reach expected state within {task_timeout_seconds}s: {status}")
+            time.sleep(0.1)
+        raise TimeoutError(f"Task {task_id} did not reach callback status {callback_status}")
 
     data_parent = Path(os.getenv("DATA_DIR", "/data"))
     data_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="funasr-smoke-", dir=data_parent) as workspace:
+    with (tempfile.TemporaryDirectory(prefix="funasr-smoke-", dir=data_parent) as workspace,
+          ThreadingHTTPServer(("127.0.0.1", 0), CallbackReceiver) as receiver):
         log_path = Path(workspace) / "server.log"
         process = None
         log = log_path.open("w")
+        callback_origin = f"http://127.0.0.1:{receiver.server_port}"
         environment = {
             **os.environ, "API_TOKEN": token, "DATA_DIR": workspace,
             "CALLBACK_SECRET": callback_secret, "CALLBACK_ALLOWED_ORIGINS": callback_origin,
-            "CALLBACK_RETRY_SECONDS": "0.05",
         }
 
         def start_server():
@@ -167,6 +160,8 @@ def main():
                 try:
                     ready = request("/readyz")
                     assert ready["device"] == report["device"], ready
+                    assert isinstance(ready["max_concurrency"], int) and ready["max_concurrency"] >= 1, ready
+                    report["max_concurrency"] = ready["max_concurrency"]
                     return child
                 except (URLError, TimeoutError, ConnectionError):
                     time.sleep(0.5)
@@ -183,6 +178,8 @@ def main():
                     child.kill()
                     child.wait()
 
+        receiver_thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+        receiver_thread.start()
         try:
             process = start_server()
             report["checks"].append("local_model_startup")
@@ -218,45 +215,58 @@ def main():
             request("/v1/voiceprints/identify", {"file": silence}, expected=422)
             request("/v1/transcriptions", {"file": b"invalid audio"}, expected=422)
             report["checks"].extend(["silence_handling", "invalid_audio_handling"])
-            task_id = request("/v1/tasks", {"file": conversation},
-                              {"speaker_count": 2, "identify_speakers": "true"}, expected=202)["task_id"]
-            wait_task(task_id, lambda state: state["status"] in {"succeeded", "failed"})
-            event = request(f"/v1/tasks/{task_id}/result")
-            assert event == request(f"/v1/tasks/{task_id}/result")
-            assert event["status"] == "succeeded" and len(event["result"]["speakers"]) == 2
-            assert request(f"/v1/tasks/{task_id}")["result_available"]
-            for directory in Path(tempfile.gettempdir()).glob("funasr-tasks-*"):
-                assert not list(directory.iterdir()), "Audio must be deleted before consumption"
-            ack_body = {"event_id": event["event_id"]}
-            assert request(f"/v1/tasks/{task_id}/ack", json_body=ack_body)["acknowledged"]
-            assert request(f"/v1/tasks/{task_id}/ack", json_body=ack_body)["acknowledged"]
+            receipt = request("/v1/tasks", {"file": reference}, {"callback_url": callback_origin + "/completed"}, expected=202)
+            assert "result" not in receipt
+            task_id = receipt["task_id"]
+            assert wait_for_callback(task_id, "delivered")["consumed_by"] == "callback"
             request(f"/v1/tasks/{task_id}/result", expected=410)
-            report["checks"].extend(["async_result_repeatable_until_ACK", "audio_deleted_before_delivery", "idempotent_ACK_cleanup"])
-            report["async_transcription"] = event["result"]
-            callback_id = request("/v1/tasks", {"file": reference}, {"callback_url": callback_origin + "/completed"}, expected=202)["task_id"]
-            wait_task(callback_id, lambda state: state["consumed_by"] == "callback")
-            assert not callback_errors and len(deliveries) == 2 and deliveries[0] == deliveries[1]
-            request(f"/v1/tasks/{callback_id}/result", expected=410)
-            report["checks"].extend(["signed_callback_retry_same_event", "callback_2xx_cleanup_without_ACK"])
-            discarded_id = request("/v1/tasks", {"file": b"invalid"}, expected=202)["task_id"]
-            assert wait_task(discarded_id, lambda state: state["status"] == "failed")["result_available"]
+            completed = deliveries[0][1]
+            assert completed["task_id"] == task_id
+            assert completed["event"] == "task.succeeded" and completed["result"]["text"].strip()
+
+            receipt = request("/v1/tasks", {"file": b"invalid audio"}, {"callback_url": callback_origin + "/failed"}, expected=202)
+            task_id = receipt["task_id"]
+            assert wait_for_callback(task_id, "delivered")["consumed_by"] == "callback"
+            failed = deliveries[1][1]
+            assert failed["event"] == "task.failed" and failed["error"]["code"] == "invalid_audio"
+
+            receipt = request("/v1/tasks", {"file": reference}, {"callback_url": callback_origin + "/unavailable"}, expected=202)
+            task_id = receipt["task_id"]
+            assert wait_for_callback(task_id, "failed")["result_available"]
+            result_path = f"/v1/tasks/{task_id}/result"
+            fallback = request(result_path)
+            assert fallback["event"] == "task.succeeded" and fallback["result"]["text"].strip()
+            request(result_path, expected=409)
+            for _ in range(2):
+                confirmed = request(f"/v1/tasks/{task_id}/ack", json_body={"event_id": fallback["event_id"]})
+                assert confirmed["acknowledged"] and confirmed["consumed_by"] == "ack"
+            request(result_path, expected=410)
+            assert deliveries == [("/completed", completed), ("/failed", failed), ("/unavailable", fallback)]
+            report["checks"].extend(["signed_success_callback", "signed_failure_callback", "confirmed_callback_clears_result",
+                                     "callback_failure_query_fallback", "pull_waits_for_ack", "ack_is_idempotent"])
+            if report["max_concurrency"] > 1:
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    parallel = [executor.submit(request, "/v1/transcriptions", {"file": sample})
+                                for sample in (reference, negative)]
+                    assert all(item.result()["text"].strip() for item in parallel)
+                report["checks"].append("parallel_transcriptions")
             stop_server(process)
             process = start_server()
             persisted = request("/v1/voiceprints")["voiceprints"]
             assert {item["speaker_id"] for item in persisted} == {"alice", "bob"}
             again = request("/v1/voiceprints/identify", {"file": positive})
             assert again["speaker_id"] == "alice"
-            request(f"/v1/tasks/{discarded_id}", expected=404)
-            report["checks"].extend(["gallery_persistence_after_process_restart", "restart_discards_unconsumed_tasks"])
+            retried = request("/v1/transcriptions", {"file": conversation}, {"speaker_count": 2})
+            assert retried["text"].strip() and len(retried["speakers"]) == 2, retried
+            report["checks"].extend(["gallery_persistence_after_process_restart", "transcription_after_process_restart"])
         except Exception:
             print(log_path.read_text()[-16000:], file=sys.stderr)
             raise
         finally:
             stop_server(process)
-            log.close()
             receiver.shutdown()
-            receiver.server_close()
-            receiver_thread.join(5)
+            receiver_thread.join()
+            log.close()
     report["status"] = "passed"
     try:
         hardware = subprocess.run(

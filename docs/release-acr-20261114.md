@@ -40,6 +40,6 @@ sha256:e3483113f71df0dac9b3fc623c4854f71976a9468e6463661663ea52144294dc
 
 47 项断网非 root 容器检查通过；真实 GPU 双人转写、声纹、完整回调签名/重试、ACK、默认 CMD healthy 和实际 Docker restart/tmpfs 清空均通过。实际硬件为 GTX 1080 8 GB，未连接 A10 线上服务器，未创建云资源。详见 [验收记录](validation-async.md)。
 
-完整启动、回调验签及 ACK 示例见 [A10 ECS Docker 教程](ecs-a10-async.md)。
+完整启动、回调验签及 ACK 示例见 [1.1 版 A10 ECS Docker 教程](https://github.com/kyriswu/huahuo-funasr/blob/a68f04118b6dd7f6e2eb39fbf21909f1f889b414/docs/ecs-a10-async.md)。
 
 本地保留 `artifacts/acr-push-async-20261114.log`、`acr-push-gpu-async-20261114.log`、`acr-manifest-async-20261114.json`、`acr-inspect-async-20261114.json`、`acr-verification-async-20261114.json` 和固定 digest 拉取日志。

@@ -1,14 +1,15 @@
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 import logging
-from queue import Empty
+from queue import Empty, SimpleQueue
 import secrets
 import time
-from typing import Annotated
+from typing import Annotated, BinaryIO
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import numpy as np
 from pydantic import BaseModel, Field
@@ -16,11 +17,11 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.audio import AudioClip, AudioError, AudioTooLarge, decode_audio
-from app.callbacks import parse_callback_target
+from app.callbacks import CallbackTarget, parse_callback_target
 from app.engine import SpeechEngine
 from app.metrics import Metrics
 from app.settings import Settings
-from app.tasks import TaskError, TaskManager
+from app.tasks import TaskError, TaskManager, prepare_upload
 from app.voiceprints import StoreError, VoiceprintExists, VoiceprintStore, match_voiceprint, validate_id
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,76 @@ bearer = HTTPBearer(auto_error=False)
 
 class TaskAcknowledgment(BaseModel):
     event_id: Annotated[str, Field(pattern=r"^evt_[0-9a-f]{32}$")]
+
+
+class TaskResultResponse(Response):
+    media_type = "application/json"
+
+    def __init__(self, tasks: TaskManager, task_id: str):
+        super().__init__()
+        self.tasks, self.task_id = tasks, task_id
+
+    async def __call__(self, scope, receive, send):
+        with self.tasks.result(self.task_id) as body:
+            self.body = body
+            self.init_headers({"Cache-Control": "no-store"})
+            await super().__call__(scope, receive, send)
+
+
+def release_engine(state, engine):
+    state.metrics.inference_active.dec()
+    state.inference_engines.put_nowait(engine)
+
+
+def processing_failure(error: Exception, metrics: Metrics) -> tuple[int, dict[str, str]]:
+    if isinstance(error, AudioTooLarge):
+        return 413, {"code": "audio_too_large", "message": str(error)}
+    if isinstance(error, AudioError):
+        return 422, {"code": "invalid_audio", "message": str(error)}
+    # Exception values may contain input text or other audio data.
+    logger.error("Request failed: %s", type(error).__name__)
+    if isinstance(error, StoreError):
+        return 503, {"code": "voiceprint_store_unavailable", "message": "Voiceprint store is corrupt or incompatible; check service logs"}
+    if type(error).__name__ == "OutOfMemoryError":
+        metrics.gpu_oom.inc()
+        return 503, {"code": "gpu_memory_exhausted", "message": "GPU memory exhausted; reduce BATCH_SIZE_S or audio length"}
+    return 500, {"code": "processing_failed", "message": "Processing failed; check service logs"}
+
+
+class InferenceRoute(APIRoute):
+    """Admit before parsing the upload. A submitted task owns its engine until delivery is attempted."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def route(request: Request):
+            state = request.app.state
+            if not state.ready:
+                raise HTTPException(503, "Models are not ready")
+            replay = self.path == "/v1/tasks" and state.tasks.check_submission(request.headers.get("Idempotency-Key"))
+            engine = None
+            if replay:
+                if not state.tasks.replay_upload.acquire(blocking=False):
+                    raise TaskError(429, "A task submission replay is in progress; retry later")
+            else:
+                try:
+                    engine = state.inference_engines.get_nowait()
+                except Empty:
+                    state.metrics.inference_rejected.inc()
+                    raise HTTPException(429, "Inference is busy; retry later", headers={"Retry-After": "2"}) from None
+                state.metrics.inference_active.inc()
+            try:
+                request.state.inference_engine = engine
+                response = await handle(request)
+                response.headers["Cache-Control"] = "no-store"
+                return response
+            finally:
+                if replay:
+                    state.tasks.replay_upload.release()
+                elif request.state.inference_engine is not None:
+                    release_engine(state, engine)
+
+        return route
 
 
 class RequestGuard:
@@ -48,8 +119,7 @@ class RequestGuard:
                     {"detail": "Invalid or missing Bearer token"}, 401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )(scope, receive, send)
-        # Transcription uploads one file. Voiceprint verification uploads two.
-        files = 1 if scope["path"].rstrip("/") in {"/v1/tasks", "/v1/transcriptions"} else 2
+        files = 2 if scope["path"].rstrip("/") == "/v1/voiceprints/verify" else 1
         body_limit = (files * self.settings.max_upload_mb + 1) * 1024 * 1024
         if b"content-length" in headers:
             try:
@@ -92,11 +162,14 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
                 logger.info("Started %d CPU inference workers with %d threads each", settings.cpu_workers, settings.cpu_threads)
             application.state.engine = engine
             application.state.store = VoiceprintStore(settings.data_dir / "voiceprints", engine.model_id)
+            slots = application.state.inference_engines = SimpleQueue()
+            for loaded_engine in engines:
+                slots.put_nowait(loaded_engine)
             tasks = application.state.tasks = TaskManager(
-                settings, engines, application.state.store, metrics, callback_sender,
+                settings, metrics, process_task_audio, lambda engine: release_engine(application.state, engine), callback_sender,
             )
-            metrics.attach(tasks, engine, settings.device)
-            tasks.start()
+            metrics.inference_capacity.set(len(engines))
+            metrics.attach_engine(engine, settings.device)
             metrics.startup.set(time.monotonic() - started)
             application.state.ready = True
             metrics.ready.set(1)
@@ -112,26 +185,19 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
                 server.server_close()
 
     application = FastAPI(
-        title="FunASR SenseVoiceSmall 离线语音服务", version="1.1.0", lifespan=lifespan,
+        title="FunASR SenseVoiceSmall 离线语音服务", version="2.0.0", lifespan=lifespan,
         description="离线转写、说话人时间段标注、声纹注册与比对。所有时间戳单位为毫秒；相似度为余弦分数。",
     )
     application.state.ready = False
     application.add_middleware(RequestGuard, settings=settings)
-
-    @application.exception_handler(TaskError)
-    async def task_error(request, error):
-        headers = {"Cache-Control": "no-store"}
-        if error.status == 429:
-            headers["Retry-After"] = "2"
-        return JSONResponse({"detail": error.detail}, error.status, headers=headers)
-
-    @application.exception_handler(AudioTooLarge)
-    async def audio_too_large(request, error):
-        return JSONResponse({"detail": str(error)}, 413)
+    inference = APIRouter(route_class=InferenceRoute)
 
     @application.exception_handler(AudioError)
-    async def invalid_audio(request, error):
-        return JSONResponse({"detail": str(error)}, 422)
+    @application.exception_handler(StoreError)
+    @application.exception_handler(Exception)
+    async def failed_inference(request, error):
+        status, failure = processing_failure(error, request.app.state.metrics)
+        return JSONResponse({"detail": failure["message"]}, status)
 
     @application.exception_handler(RequestValidationError)
     async def invalid_request(request, error):
@@ -148,53 +214,69 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
     async def already_registered(request, error):
         return JSONResponse({"detail": str(error)}, 409)
 
-    @application.exception_handler(StoreError)
-    async def invalid_store(request, error):
-        logger.error("Voiceprint store is unavailable: %s", error)
-        return JSONResponse({"detail": "Voiceprint store is corrupt or incompatible; check service logs"}, 503)
-
-    @application.exception_handler(Exception)
-    async def failed_inference(request, error):
-        # Avoid logging exception values, which may contain input text or other audio data.
-        logger.error("Request failed: %s", type(error).__name__)
-        if type(error).__name__ == "OutOfMemoryError":
-            request.app.state.metrics.gpu_oom.inc()
-            return JSONResponse({"detail": "GPU memory exhausted; reduce BATCH_SIZE_S or audio length"}, 503)
-        return JSONResponse({"detail": "Processing failed; check service logs"}, 500)
+    @application.exception_handler(TaskError)
+    async def task_error(request, error):
+        headers = {"Cache-Control": "no-store"}
+        if error.status == 429:
+            headers["Retry-After"] = "2"
+        return JSONResponse({"detail": error.detail}, error.status, headers=headers)
 
     def check_token(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
         # Middleware performs early authentication; this dependency also declares OpenAPI security.
         if settings.api_token and (credentials is None or not secrets.compare_digest(credentials.credentials.encode(), settings.api_token.encode())):
             raise HTTPException(401, "Invalid or missing Bearer token")
 
-    @contextmanager
-    def inference_slot(request: Request):
-        if not request.app.state.ready:
-            raise HTTPException(503, "Models are not ready")
-        tasks = request.app.state.tasks
-        if tasks.has_pending_inference():
-            raise HTTPException(429, "Async inference tasks are queued; retry later", headers={"Retry-After": "2"})
-        try:
-            engine = tasks.inference_pool.get_nowait()
-        except Empty:
-            raise HTTPException(429, "Inference is busy; retry later", headers={"Retry-After": "2"})
-        try:
-            yield engine
-        finally:
-            tasks.inference_pool.put_nowait(engine)
-
     def selected_threshold(value):
         return settings.voiceprint_threshold if value is None else value
 
-    def decode_upload(file: UploadFile, max_seconds: int) -> AudioClip:
-        with file.file as source:
+    def decode_upload(source: BinaryIO, max_seconds: int) -> AudioClip:
+        with source:
             return decode_audio(source, settings, max_seconds)
+
+    def run_transcription(engine, source: BinaryIO, options: dict, mode: str) -> dict:
+        state = application.state
+        with state.metrics.stage.labels(mode, "decode").time():
+            clip = decode_upload(source, settings.max_audio_seconds)
+        records = state.store.records() if options["identify_speakers"] else None
+        with state.metrics.stage.labels(mode, "inference").time():
+            return engine.transcribe(clip, options["speaker_count"], records, options["threshold"])
+
+    def process_task_audio(engine, source: BinaryIO, options: dict) -> tuple[dict | None, dict | None]:
+        try:
+            return run_transcription(engine, source, options, "async"), None
+        except Exception as error:
+            _, failure = processing_failure(error, application.state.metrics)
+            return None, failure
 
     def ensure_valid_id(speaker_id):
         try:
             return validate_id(speaker_id)
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
+
+    def callback_target(url: str) -> CallbackTarget:
+        if not settings.callback_secret or not settings.callback_allowed_origins:
+            raise HTTPException(503, "Callbacks require CALLBACK_SECRET and CALLBACK_ALLOWED_ORIGINS")
+        try:
+            return parse_callback_target(url, settings.callback_allowed_origins)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    async def launch_task(request: Request, file: UploadFile, options: dict, url: str | None,
+                          key: str | None) -> JSONResponse:
+        target = callback_target(url) if url is not None else None
+        source, fingerprint = await run_in_threadpool(prepare_upload, file.file, settings, options, target, key)
+        launched = False
+        try:
+            receipt, launched = request.app.state.tasks.submit(
+                request.state.inference_engine, source, options, target, key, fingerprint,
+            )
+            if launched:
+                request.state.inference_engine = None
+        finally:
+            if not launched:
+                source.close()
+        return JSONResponse(receipt, 202, headers={"Location": f"/v1/tasks/{receipt['task_id']}"})
 
     @application.get("/healthz", include_in_schema=False)
     async def health():
@@ -204,67 +286,52 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
     async def ready(request: Request):
         if not request.app.state.ready:
             raise HTTPException(503, "Models are not ready")
-        return {"status": "ready", "device": settings.device}
+        return {"status": "ready", "device": settings.device, "max_concurrency": settings.cpu_workers}
 
-    @application.post("/v1/transcriptions", dependencies=[Depends(check_token)], deprecated=True,
-                      summary="同步转写（兼容旧调用）")
-    def transcribe(
+    @inference.post("/v1/transcriptions", dependencies=[Depends(check_token)], summary="同步转写",
+                    description="直接返回结果。传入 callback_url 时，返回 202 和任务 ID 并异步发送签名事件。",
+                    responses={202: {"description": "已接受回调任务"}, 429: {"description": "推理槽位已满"},
+                               503: {"description": "推理服务暂不可用"}})
+    async def transcribe(
         request: Request,
         file: Annotated[UploadFile, File(description="待转写的完整音频")],
         speaker_count: Annotated[int | None, Form(ge=1, le=30)] = None,
         identify_speakers: Annotated[bool, Form()] = False,
         threshold: Annotated[float | None, Form(ge=-1, le=1)] = None,
+        callback_url: Annotated[str | None, Form(max_length=2048, description="接收签名结果的 HTTP(S) 地址")] = None,
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ):
-        with inference_slot(request) as engine:
-            metrics = request.app.state.metrics
-            with metrics.stage.labels("sync", "decode").time():
-                clip = decode_upload(file, settings.max_audio_seconds)
-            records = request.app.state.store.records() if identify_speakers else None
-            with metrics.stage.labels("sync", "inference").time():
-                return engine.transcribe(clip, speaker_count, records, selected_threshold(threshold))
+        options = {"speaker_count": speaker_count, "identify_speakers": identify_speakers,
+                   "threshold": selected_threshold(threshold)}
+        if callback_url is not None:
+            return await launch_task(request, file, options, callback_url, idempotency_key)
+        return await run_in_threadpool(run_transcription, request.state.inference_engine, file.file, options, "sync")
 
-    @application.post("/v1/tasks", dependencies=[Depends(check_token)], status_code=202,
-                      summary="提交异步转写任务",
-                      description="上传完成后返回任务 ID，支持查询状态和结果，也可指定回调地址。")
-    def submit_task(
+    @inference.post("/v1/tasks", dependencies=[Depends(check_token)], status_code=202,
+                    summary="提交异步转写", description="有空闲槽位时返回任务 ID 并开始处理。")
+    async def submit_task(
         request: Request,
-        file: Annotated[UploadFile, File(description="待转写的完整音频，解码结束后删除容器内暂存副本")],
+        file: Annotated[UploadFile, File(description="待转写的完整音频")],
         speaker_count: Annotated[int | None, Form(ge=1, le=30)] = None,
         identify_speakers: Annotated[bool, Form()] = False,
         threshold: Annotated[float | None, Form(ge=-1, le=1)] = None,
         callback_url: Annotated[str | None, Form(max_length=2048)] = None,
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ):
-        if not request.app.state.ready:
-            raise HTTPException(503, "Models are not ready")
-        target = None
-        if callback_url:
-            if not settings.callback_secret or not settings.callback_allowed_origins:
-                raise HTTPException(503, "Callbacks require CALLBACK_SECRET and CALLBACK_ALLOWED_ORIGINS")
-            try:
-                target = parse_callback_target(callback_url, settings.callback_allowed_origins)
-            except ValueError as error:
-                raise HTTPException(422, str(error)) from error
-        status = request.app.state.tasks.submit(
-            file.file,
-            {"speaker_count": speaker_count, "identify_speakers": identify_speakers,
-             "threshold": selected_threshold(threshold)},
-            target, idempotency_key,
-        )
-        return JSONResponse(status, 202, headers={"Cache-Control": "no-store", "Location": f"/v1/tasks/{status['task_id']}"})
+        options = {"speaker_count": speaker_count, "identify_speakers": identify_speakers,
+                   "threshold": selected_threshold(threshold)}
+        return await launch_task(request, file, options, callback_url, idempotency_key)
 
-    @application.get("/v1/tasks/{task_id}", dependencies=[Depends(check_token)],
-                     summary="只查询状态，不包含或消费结果")
+    @application.get("/v1/tasks/{task_id}", dependencies=[Depends(check_token)], summary="查询任务状态")
     def task_status(request: Request, task_id: str):
         return JSONResponse(request.app.state.tasks.status(task_id), headers={"Cache-Control": "no-store"})
 
     @application.get("/v1/tasks/{task_id}/result", dependencies=[Depends(check_token)],
-                     summary="获取完整事件，可重复读取；保存后须 ACK")
-    def task_result(request: Request, task_id: str):
-        return Response(request.app.state.tasks.result(task_id), media_type="application/json", headers={"Cache-Control": "no-store"})
+                     summary="领取完整结果，保存后提交 ACK")
+    async def task_result(request: Request, task_id: str):
+        return TaskResultResponse(request.app.state.tasks, task_id)
 
-    @application.post("/v1/tasks/{task_id}/ack", dependencies=[Depends(check_token)],
-                      summary="以 event_id 确认消费并清理结果，重复确认幂等")
+    @application.post("/v1/tasks/{task_id}/ack", dependencies=[Depends(check_token)], summary="确认接受结果")
     def task_ack(request: Request, task_id: str, acknowledgment: TaskAcknowledgment):
         return JSONResponse(
             request.app.state.tasks.ack(task_id, acknowledgment.event_id), headers={"Cache-Control": "no-store"},
@@ -275,34 +342,34 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
         return {"voiceprints": [VoiceprintStore.public(item) for item in request.app.state.store.records()]}
 
     # Static routes precede /{speaker_id} so identify/verify cannot be mistaken for IDs.
-    @application.post("/v1/voiceprints/identify", dependencies=[Depends(check_token)])
+    @inference.post("/v1/voiceprints/identify", dependencies=[Depends(check_token)])
     def identify(
         request: Request, file: Annotated[UploadFile, File()],
         threshold: Annotated[float | None, Form(ge=-1, le=1)] = None,
         top_k: Annotated[int, Form(ge=1, le=20)] = 5,
     ):
-        with inference_slot(request) as engine:
-            clip = decode_upload(file, settings.max_voiceprint_seconds)
-            embedding, seconds = engine.embedding(clip)
-            result = match_voiceprint(embedding, request.app.state.store.records(), selected_threshold(threshold), top_k)
-            return {**result, "speech_seconds": round(seconds, 3), "model_id": engine.model_id}
+        engine = request.state.inference_engine
+        clip = decode_upload(file.file, settings.max_voiceprint_seconds)
+        embedding, seconds = engine.embedding(clip)
+        result = match_voiceprint(embedding, request.app.state.store.records(), selected_threshold(threshold), top_k)
+        return {**result, "speech_seconds": round(seconds, 3), "model_id": engine.model_id}
 
-    @application.post("/v1/voiceprints/verify", dependencies=[Depends(check_token)])
+    @inference.post("/v1/voiceprints/verify", dependencies=[Depends(check_token)])
     def verify(
         request: Request,
         reference: Annotated[UploadFile, File(description="已知单人参考音频")],
         query: Annotated[UploadFile, File(description="待核验单人音频")],
         threshold: Annotated[float | None, Form(ge=-1, le=1)] = None,
     ):
-        with inference_slot(request) as engine:
-            first, first_seconds = engine.embedding(decode_upload(reference, settings.max_voiceprint_seconds))
-            second, second_seconds = engine.embedding(decode_upload(query, settings.max_voiceprint_seconds))
-            score = float(np.clip(np.dot(first, second), -1, 1))
-            value = selected_threshold(threshold)
-            return {"same_speaker": score >= value, "score": round(score, 6), "threshold": value,
-                    "reference_speech_seconds": round(first_seconds, 3), "query_speech_seconds": round(second_seconds, 3)}
+        engine = request.state.inference_engine
+        first, first_seconds = engine.embedding(decode_upload(reference.file, settings.max_voiceprint_seconds))
+        second, second_seconds = engine.embedding(decode_upload(query.file, settings.max_voiceprint_seconds))
+        score = float(np.clip(np.dot(first, second), -1, 1))
+        value = selected_threshold(threshold)
+        return {"same_speaker": score >= value, "score": round(score, 6), "threshold": value,
+                "reference_speech_seconds": round(first_seconds, 3), "query_speech_seconds": round(second_seconds, 3)}
 
-    @application.post("/v1/voiceprints/{speaker_id}", dependencies=[Depends(check_token)], status_code=201)
+    @inference.post("/v1/voiceprints/{speaker_id}", dependencies=[Depends(check_token)], status_code=201)
     def enroll(
         request: Request, speaker_id: str, file: Annotated[UploadFile, File(description="干净单人音频，建议 10-30 秒")],
         name: Annotated[str, Form(max_length=128)] = "",
@@ -311,10 +378,9 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
         ensure_valid_id(speaker_id)
         if speaker_id in {"identify", "verify"}:
             raise HTTPException(422, "speaker_id is reserved")
-        with inference_slot(request) as engine:
-            clip = decode_upload(file, settings.max_voiceprint_seconds)
-            embedding, seconds = engine.embedding(clip)
-            return request.app.state.store.put(speaker_id, name, embedding, seconds, replace)
+        clip = decode_upload(file.file, settings.max_voiceprint_seconds)
+        embedding, seconds = request.state.inference_engine.embedding(clip)
+        return request.app.state.store.put(speaker_id, name, embedding, seconds, replace)
 
     @application.delete("/v1/voiceprints/{speaker_id}", dependencies=[Depends(check_token)])
     def remove(request: Request, speaker_id: str):
@@ -325,6 +391,7 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
             raise HTTPException(404, "Voiceprint not found") from None
         return {"deleted": speaker_id}
 
+    application.include_router(inference)
     return application
 
 

@@ -23,7 +23,7 @@ def _parse(url: str) -> tuple[CallbackTarget, str]:
     parsed = urlsplit(url)
     if (
         parsed.scheme not in {"http", "https"} or not parsed.hostname
-        or parsed.username is not None or parsed.password is not None or parsed.fragment
+        or parsed.username is not None or parsed.password is not None or "#" in url
     ):
         raise ValueError("Callback URL must use HTTP(S), without credentials or fragment")
     port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)

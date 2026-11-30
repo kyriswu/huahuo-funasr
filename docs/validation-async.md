@@ -49,4 +49,4 @@ Linux amd64，UID/GID 10001:10001，大小 9,580,097,587 bytes。`Dockerfile.rel
 - `artifacts/default-async-report.json`
 - `artifacts/default-async-restart-report.json`
 
-部署示例和回调契约见 [A10 ECS Docker 教程](ecs-a10-async.md)。
+部署示例和回调契约见 [1.1 版 A10 ECS Docker 教程](https://github.com/kyriswu/huahuo-funasr/blob/a68f04118b6dd7f6e2eb39fbf21909f1f889b414/docs/ecs-a10-async.md)。

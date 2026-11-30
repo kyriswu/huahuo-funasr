@@ -1,6 +1,6 @@
 # FunASR SenseVoiceSmall 离线语音服务
 
-基于 [modelscope/FunASR](https://github.com/modelscope/FunASR) 构建 Linux amd64 和 arm64 的 CPU 镜像，以及 Linux amd64 的 GPU 镜像。两版共用 SenseVoiceSmall、FSMN-VAD、CT-Transformer 标点和 CAM++ 模型，推理可以完全断网。支持内存异步任务、带签名的完成回调和显式 ACK。回调需要能访问下游服务。
+基于 [modelscope/FunASR](https://github.com/modelscope/FunASR) 构建 Linux amd64 和 arm64 的 CPU 镜像，以及 Linux amd64 的 GPU 镜像。两版共用 SenseVoiceSmall、FSMN-VAD、CT-Transformer 标点和 CAM++ 模型，推理可以完全断网。提供同步转写，以及支持签名回调和按任务 ID 领取结果的异步接口。业务任务由调用方持久化和调度。
 
 前期用 CPU 测试。Fun-ASR-Nano 将在后续接入线上 GPU 服务。产品热词留到需求明确后实现。
 
@@ -16,7 +16,7 @@ docker compose up -d --build --wait --wait-timeout 600
 curl --fail http://127.0.0.1:8000/readyz
 ```
 
-GPU 版使用 CUDA 12.8。宿主机需要兼容的 NVIDIA 驱动、NVIDIA Container Toolkit 和支持 `gpus` 配置的 Docker Compose 2.30+。目标 T4 16 GB，容器建议从 4 vCPU、12 GiB 内存开始压测。 [ECS GPU 部署与回调教程](docs/ecs-a10-async.md)
+GPU 版使用 CUDA 12.8。宿主机需要兼容的 NVIDIA 驱动、NVIDIA Container Toolkit 和支持 `gpus` 配置的 Docker Compose 2.30+。目标 T4 16 GB，容器建议从 4 vCPU、12 GiB 内存开始压测。 [ECS GPU 部署](docs/ecs-a10-async.md)
 
 ```bash
 docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
@@ -47,7 +47,7 @@ resources:
 
 内存充足时，4、8、16、32 核分别开 1、2、4、8 路。每路加载独立模型，自动配置按每路 4 GiB 估算内存预算，受可见的 cgroup 内存上限和机器内存限制，至少保留一路。例如 8 核、6 GiB 时会开一路。用业务中最长的录音验证实际内存峰值。
 
-`requests.cpu` 用于调度。没有可见的 CPU 配额时，服务使用进程可用核心数。调整 Pod 规格后，服务将在下次启动时重新检测，日志会显示推理路数和线程数。可用 `CPU_WORKERS` 或 `CPU_THREADS` 的整数值手动调整。指定线程数并保持自动路数时，服务按指定线程数计算每路所需的 CPU 预算。异步任务由同一个 FastAPI 进程管理。
+`requests.cpu` 用于调度。没有可见的 CPU 配额时，服务使用进程可用核心数。调整 Pod 规格后，服务将在下次启动时重新检测，日志会显示推理路数和线程数。可用 `CPU_WORKERS` 或 `CPU_THREADS` 的整数值手动调整。指定线程数并保持自动路数时，服务按指定线程数计算每路所需的 CPU 预算。
 
 在与服务同规格的测试容器中，用同一段业务音频比较线程数和并行路数。脚本先预热再计时，输出每秒处理的音频秒数、推理耗时中位数、平均使用的 CPU 核数和进程峰值内存。`--file` 省略时使用镜像内公开的双人音频。计时范围包含语音活动检测、转写、说话人分段和标点。
 
@@ -58,38 +58,61 @@ done
 python -m scripts.benchmark_cpu --workers 2 --threads 1 --file /data/sample.wav
 ```
 
-打开 `http://127.0.0.1:8000/docs`，点击 **Authorize** 填入 token。同步接口忙时返回 429 和 `Retry-After: 2`。
+打开 `http://127.0.0.1:8000/docs`，点击 **Authorize** 填入 token。
 
-## 异步转写、回调与 ACK
+## 同步转写与业务调度
 
-新接入使用 `POST /v1/tasks`，音频上传并暂存后返回 `202` 和 `task_id`。旧同步接口 `POST /v1/transcriptions` 已弃用，保留供现有调用方兼容。单份转写音频默认最多六小时（`21600` 秒），可用 `MAX_AUDIO_SECONDS` 设置更短上限。上传文件默认最多 1024 MiB。
+`POST /v1/transcriptions` 接收 multipart 音频，处理完成后以 HTTP `200` 直接返回转写结果。`POST /v1/tasks` 在上传完成并分配推理槽位后返回 `202` 和 `task_id`，完整结果通过回调或结果查询交付。`/v1/transcriptions` 带 `callback_url` 时也会按异步任务处理并返回 `202`。
 
-| 接口 | 作用 |
+单份音频默认最多六小时（`21600` 秒），可通过 `MAX_AUDIO_SECONDS` 调低上限。单文件默认最多 1024 MiB，上传和解码临时文件在解码结束后清理。
+
+`GET /readyz` 在模型就绪时返回 `status`、`device` 和 `max_concurrency`。`max_concurrency` 是单个进程的推理槽位数，转写、声纹注册、识别和核验共享。每个推理请求在接收上传正文前占用一个槽位，槽位忙时返回 `429` 和 `Retry-After: 2`。
+
+`huahuo-server` 按业务任务 ID 持久化队列和原始音频引用，待 `/readyz` 返回 `200` 后按实例容量投递。FunASR 接单后直接运行，遇到 `429` 时可由业务端退避重试。队列和在途任务清空且结果已确认后，再进入缩容倒计时。
+
+同一个 Pod 上，`POST /v1/tasks` 使用相同 `Idempotency-Key`、音频和参数重试时会返回原任务 ID。音频或参数冲突返回 `409`。提交响应丢失时可用同一提交键重试，幂等记录与任务状态一起保留。
+
+### 签名回调
+
+将接收端的来源加入 `CALLBACK_ALLOWED_ORIGINS`，并在 FunASR 和接收端配置同一 `CALLBACK_SECRET`。白名单按协议、主机和端口匹配，填写如 `https://business.example.com` 或 `http://business:8080`，多个来源用逗号分隔。回调地址可带路径和查询参数，禁止 URL 凭证、片段和重定向。
+
+```bash
+curl --fail-with-body http://127.0.0.1:8000/v1/tasks \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H 'Idempotency-Key: meeting-001' \
+  -F file=@meeting.mp3 \
+  -F callback_url=https://business.example.com/asr/completed
+```
+
+FunASR 处理完成后向 `callback_url` POST 一次。成功事件为 `task.succeeded`，`result` 包含完整转写结果。解码或推理失败发送 `task.failed`，`result` 为 `null`，`error` 包含 `code` 和 `message`。事件包含 `event_id`、`event`、`task_id`、`status`、`result` 和 `error`。URL 校验、鉴权和容量拒绝在转写开始前直接返回 HTTP 错误。
+
+接收端用 `X-FunASR-Timestamp`、`X-FunASR-Event-Id` 和 `X-FunASR-Signature` 验签。签名是 `v1=` 加 HMAC-SHA256 十六进制值，输入为 `timestamp + "." + event_id + "." + 原始请求体字节`。校验时间戳及正文事件 ID，保存后返回任意 `2xx`。FunASR 收到 `2xx` 后清理完整结果。投递失败或未填写回调地址时，可以按任务 ID 领取结果。
+
+### 按任务 ID 查询并确认
+
+| 请求 | 行为 |
 | --- | --- |
-| `POST /v1/tasks` | 提交转写，表单沿用转写参数，额外支持 `callback_url` |
-| `GET /v1/tasks/{task_id}` | 只查询状态，不含解析结果，不消费 |
-| `GET /v1/tasks/{task_id}/result` | 获取完整事件，可重复获取，不消费 |
-| `POST /v1/tasks/{task_id}/ack` | 保存结果后发送 `{"event_id":"evt_..."}`，确认消费并清理 |
+| `GET /v1/tasks/{task_id}` | 查询处理和交付状态 |
+| `GET /v1/tasks/{task_id}/result` | 领取完整事件。推理中、回调发送中、查询传输中或等待 ACK 时返回 `409`。确认后返回 `410` |
+| `POST /v1/tasks/{task_id}/ack` | 请求体为 `{"event_id":"evt_…"}`。调用方保存后提交，匹配的 ACK 清理完整结果，重复 ACK 幂等 |
 
-回调直接 POST 完整事件。下游保存结果并按固定 `event_id` 去重后返回 2xx，服务端自动清理，无需另发 ACK。主动获取结果时，业务保存成功后再 ACK。两条确认路径均幂等；已消费取结果返回 410，未完成返回 409，未知或重启前任务返回 404。
+查询结束后等待 ACK 30 秒。到期仍未确认时，可以领取同一个 `event_id`，正文保持一致。回调确认或查询 ACK 中任一成功后，两种途径都结束交付。业务侧按 `event_id` 去重，以处理确认响应丢失的情况。
 
-部署示例将上传音频和解码 PCM 暂存在容器的 `/tmp`。解码成功或失败后即释放容器内的音频副本。已接受的 `Idempotency-Key` 重试只校验上传内容与参数，复用原任务。未消费结果留在当前进程内，包括回调重试耗尽的结果。服务解析完上传表单后开始计入任务容量，满额返回 `429`。已消费的简要状态默认保留一小时，最多 1024 条。
+完整结果只在当前 Pod 内存中等待确认，最多保留 `MAX_PENDING_TASKS` 个在途和待确认任务，满额返回 `429`。确认后只保留简要状态用于查询和重复 ACK。查询应访问原提交实例，重启或状态淘汰后返回 `404`。调用方保留原音频引用，并按业务任务 ID 恢复和去重。
 
-查询、取结果和 ACK 需访问接收任务的实例。服务重启后需要重新提交尚未完成交付的任务。业务端应保留原始音频，直到结果已持久化并确认消费。声纹注册数据继续保存在 `/data/voiceprints`。
-
-回调需配置 `CALLBACK_ALLOWED_ORIGINS`（例如 `https://business.example.com,http://10.0.0.8:8080`）和独立 `CALLBACK_SECRET`。来源匹配 scheme、host、port，禁止重定向。HMAC 验签、重试规则和 curl 示例见 [部署教程](docs/ecs-a10-async.md)。
+从 1.1.x 切到 2.0 前，先处理完旧实例的在途任务和结果确认。现有 `/v1/tasks` 提交、查询和 ACK 路径可继续使用。2.0 的回调尝试一次，推理槽位满时由调用方处理 `429`。
 
 ## 调用
 
 转写并自动估计说话人数：
 
 ```bash
-curl --fail-with-body http://127.0.0.1:8000/v1/tasks \
+curl --fail-with-body http://127.0.0.1:8000/v1/transcriptions \
   -H "Authorization: Bearer $API_TOKEN" \
   -F file=@meeting.mp3
 ```
 
-已知人数可增加 `-F speaker_count=2`。根据返回的 `task_id` 查询状态，完成后从结果接口读取事件，或通过提交时指定的 `callback_url` 接收事件。事件的 `result` 包含 `text`、`timestamps_ms`、`segments` 和 `speakers`。音频位置以毫秒计，`duration_seconds` 和 `processing_seconds` 以秒计。 [查询与 ACK 示例](docs/ecs-a10-async.md#查询兜底与-ack)
+已知人数可增加 `-F speaker_count=2`。响应包含 `text`、`timestamps_ms`、`segments` 和 `speakers`。音频位置以毫秒计，`duration_seconds` 和 `processing_seconds` 以秒计。
 
 注册声纹，建议使用 10–30 秒干净的单人音频。至少需要 3 秒被 VAD 检出的有效语音：
 
@@ -122,12 +145,12 @@ curl --fail-with-body http://127.0.0.1:8000/v1/voiceprints/verify \
 同时转写、分人并识别姓名：
 
 ```bash
-curl --fail-with-body http://127.0.0.1:8000/v1/tasks \
+curl --fail-with-body http://127.0.0.1:8000/v1/transcriptions \
   -H "Authorization: Bearer $API_TOKEN" \
   -F file=@meeting.wav -F identify_speakers=true -F threshold=0.5
 ```
 
-在事件的 `result.speakers[].voiceprint` 中读取身份结果，与 `result.segments[].speaker_id` 关联。声纹相似度为 **[-1, 1] 的原始余弦分数，不是概率**。默认 0.5 是起始参数，应使用业务中的同人/异人录音校准。短音频、噪声、重叠说话会影响聚类和身份匹配。
+从 `speakers[].voiceprint` 读取身份结果，与 `segments[].speaker_id` 关联。声纹相似度为 **[-1, 1] 的原始余弦分数**。默认 0.5 是起始参数，应使用业务中的同人/异人录音校准。短音频、噪声、重叠说话会影响聚类和身份匹配。
 
 管理声纹：
 
@@ -182,7 +205,7 @@ docker push "$ACR_IMAGE"
 
 部署时优先使用推送后得到的 `仓库@sha256:...` digest。ECI 需要拉取镜像所需的 ACR 访问能力，**语音服务本身无需公网**；NAS 同样需要 VPC 内可达。
 
-下方 ECI/ACK 示例面向 GPU 部署，填写 SenseVoiceSmall GPU 镜像的发布摘要。 [A10 ECS 异步部署](docs/ecs-a10-async.md)
+下方 ECI/ACK 示例面向 GPU 部署，填写 SenseVoiceSmall GPU 镜像的发布摘要。 [A10 ECS 部署](docs/ecs-a10-async.md)
 
 直接创建 ECI 的请求生成器（不会创建云资源）：
 
@@ -235,18 +258,15 @@ python3 -m venv .venv-deploy
 | `MAX_VOICEPRINT_SECONDS` | `120` | 每条注册/识别/核验音频最长秒数 |
 | `MIN_VOICE_SECONDS` | `3` | 声纹所需最少有效语音秒数 |
 | `DECODE_TIMEOUT_SECONDS` | `120` | FFmpeg 单次解码超时，单位秒，可按部署调整 |
-| `MAX_PENDING_TASKS` | `16` | 上传中、排队、运行及未消费任务总上限 |
-| `MAX_TASK_AUDIO_MB` | `1024` | 全部任务暂存上传音频的总大小上限，单位 MiB |
-| `MAX_TASK_RESULT_MB` | `16` | 单任务事件大小上限，单位 MiB，超限生成小型失败事件 |
-| `TASK_STATUS_TTL_SECONDS` | `3600` | 仅已消费简要状态的保留时间，未消费不适用 |
-| `TASK_HISTORY_LIMIT` | `1024` | 已消费简要状态最大条数 |
-| `CALLBACK_ALLOWED_ORIGINS` | 空 | 允许的回调来源，逗号分隔；配置后才允许回调 |
-| `CALLBACK_SECRET` | 空 | 独立回调 HMAC-SHA256 密钥，不复用 API token |
-| `CALLBACK_TIMEOUT_SECONDS` | `10` | 回调连接/读写超时 |
-| `CALLBACK_MAX_ATTEMPTS` | `10` | 总发送次数上限，耗尽后结果继续保留 |
-| `CALLBACK_RETRY_SECONDS` | `10` | 重试起始间隔，指数退避、最高一小时，带抖动 |
+| `CALLBACK_ALLOWED_ORIGINS` | 空 | 允许回调的来源列表，逗号分隔 |
+| `CALLBACK_SECRET` | 空 | 与接收端共享的 HMAC 密钥 |
+| `CALLBACK_TIMEOUT_SECONDS` | `10` | 回调连接及读写的 socket 超时，单位秒 |
+| `MAX_PENDING_TASKS` | `16` | 在途和待确认结果总数上限 |
+| `MAX_TASK_RESULT_MB` | `16` | 结果事件大小上限，单位 MiB，超限时生成 `result_unavailable` 失败事件 |
+| `TASK_STATUS_TTL_SECONDS` | `3600` | 确认后的简要状态保留秒数 |
+| `TASK_HISTORY_LIMIT` | `1024` | 确认后的简要状态保留条数上限 |
 
-支持 FFmpeg 可解码的 WAV、MP3、FLAC、M4A、OGG 等格式；统一转换为 16 kHz 单声道。仅接受文件上传，不接受远端 URL。
+音频通过表单上传，支持 FFmpeg 可解码的 WAV、MP3、FLAC、M4A、OGG 等格式，统一转换为 16 kHz 单声道。
 
 ## 验证
 
@@ -257,7 +277,7 @@ docker build --platform linux/amd64 --build-arg BUILD_PROFILE=cpu --target test 
 docker run --rm --network none funasr-eci:test
 ```
 
-以下命令在断网环境用公开示例音频验收 CPU 版，覆盖双说话人转写、正反声纹核验、身份映射、静音处理和重启后的声纹持久化。
+以下命令在断网环境用公开示例音频验收 CPU 版，覆盖双说话人转写、正反声纹核验、身份映射、静音处理、本机 HTTP 签名回调、按任务 ID 查询并确认，以及重启后的声纹持久化。
 
 ```bash
 docker run --rm --platform linux/amd64 --network none \

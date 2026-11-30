@@ -51,7 +51,7 @@ python -c 'import torch; print(torch.cuda.get_device_name(0), torch.cuda.get_dev
 
 [验证清单](../deploy/ask-smoke.yaml)为初始副本数为 0 的单副本 Deployment，通过 ECI 请求 T4 16 GB 和 Tesla 570 驱动。将 `FUNASR_IMAGE` 设置为验证集群可拉取的 SenseVoiceSmall GPU 镜像摘要。 [ASK ECI GPU 规格](https://help.aliyun.com/zh/ack/serverless-kubernetes/user-guide/create-an-eci-pod)
 
-选择已有的 ASK 验证命名空间和镜像访问权限。复用该命名空间的镜像拉取配置，必要时在 Pod 模板中引用已有的 `imagePullSecrets`。清单从同命名空间的 `huahuo-funasr-ask-smoke` Secret 的 `token` 键读取测试 API token。声纹和任务数据只写入该验证 Pod。
+选择已有的 ASK 验证命名空间和镜像访问权限。复用该命名空间的镜像拉取配置，必要时在 Pod 模板中引用已有的 `imagePullSecrets`。清单从同命名空间的 `huahuo-funasr-ask-smoke` Secret 的 `token` 键读取测试 API token。声纹和临时音频文件只写入该验证 Pod。
 
 ```bash
 export ASK_NAMESPACE=ns-applications
@@ -73,11 +73,11 @@ kubectl -n "$ASK_NAMESPACE" exec deployment/huahuo-funasr-ask-smoke -c api -- nv
 kubectl -n "$ASK_NAMESPACE" port-forward deployment/huahuo-funasr-ask-smoke 8000:8000 9464:9464
 ```
 
-在另一个终端确认 `/readyz` 返回 `cuda:0`，并读取 `http://127.0.0.1:9464/metrics`。用公开样例录音按[异步任务流程](ecs-a10-async.md#提交与正常回调)提交转写。通过[结果查询和 ACK](ecs-a10-async.md#查询兜底与-ack)验证结果已持久化、ACK 成功、再次读取返回 410。如需验证签名回调，可以在验证 Deployment 中配置 `CALLBACK_SECRET` 和 `CALLBACK_ALLOWED_ORIGINS` 并使用测试接收端。
+在另一个终端确认 `/readyz` 返回 `cuda:0` 和 `max_concurrency: 1`，并读取 `http://127.0.0.1:9464/metrics`。用公开样例录音向 `POST /v1/tasks` 提交 multipart 请求并保存 `task_id`。领取结果并确认转写文本、时间戳和说话人分段已保存，再发送 ACK。验证签名回调时，为测试接收端配置 `CALLBACK_ALLOWED_ORIGINS` 和 `CALLBACK_SECRET`，并在请求中传入 `callback_url`。 [查询与确认协议](../README.md#按任务-id-查询并确认) · [签名回调](../README.md#签名回调)
 
-同集群的 `huahuo-monitor` 通过 Pod 标签发现 `api:9464`。用 `up{job="application",service="huahuo-funasr",role="api-server"}` 确认已抓取，再检查 `funasr_ready`、转写各阶段耗时、未消费任务数及 PyTorch CUDA 显存峰值。缩容前等待至少一次成功抓取。跨集群时需另外配置发现目标，同一 VPC 提供网络路径。
+同集群的 `huahuo-monitor` 通过 Pod 标签发现 `api:9464`。用 `up{job="application",service="huahuo-funasr",role="api-server"}` 确认已抓取，再检查 `funasr_ready`、转写各阶段耗时、推理槽位占用及 PyTorch CUDA 显存峰值。缩容前等待至少一次成功抓取。跨集群时需另外配置发现目标，同一 VPC 提供网络路径。
 
-业务结果已确认消费后，将验证 Deployment 缩回零副本。
+保存转写结果后，将验证 Deployment 缩回零副本。
 
 ```bash
 kubectl -n "$ASK_NAMESPACE" scale deployment/huahuo-funasr-ask-smoke --replicas=0

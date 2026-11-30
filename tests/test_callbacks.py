@@ -11,6 +11,7 @@ from app.callbacks import parse_callback_target, send_callback
 
 @pytest.mark.parametrize("url", [
     "file:///tmp/audio", "https://user:password@receiver.example/hook", "https://receiver.example/hook#fragment",
+    "https://receiver.example/hook#",
     "https://receiver.example:0/hook", "https://receiver.example:99999/hook", "https://receiver.example/\r\nx",
     "https://other.example/hook", "http://169.254.169.254/latest/meta-data/",
 ])

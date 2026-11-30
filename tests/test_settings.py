@@ -138,7 +138,6 @@ def test_default_transcription_limits_support_six_hour_recordings(monkeypatch):
     for settings in (Settings(), Settings.from_env()):
         assert settings.max_audio_seconds == 21600
         assert settings.max_upload_mb * 1024 * 1024 >= 21600 * 16000 * 2 + 44
-        assert settings.max_task_audio_mb >= settings.max_upload_mb
 
 
 def test_deployment_can_lower_the_duration_limit(monkeypatch):
