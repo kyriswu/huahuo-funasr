@@ -58,7 +58,7 @@ def startup_models(monkeypatch, tmp_path):
         if path.read_bytes().endswith(b"corrupt"):
             raise RuntimeError("Broken checkpoint")
 
-    torch = SimpleNamespace(load=load, set_num_threads=lambda value: None)
+    torch = SimpleNamespace(load=load, get_num_threads=lambda: 4, set_num_threads=lambda value: None)
     loader = SimpleNamespace(torch=torch)
 
     class AutoModel:
@@ -85,6 +85,27 @@ def startup_models(monkeypatch, tmp_path):
         contents = b"legacy" if role == "punc" else b"PK\x03\x04"
         (root / checkpoint).write_bytes(contents)
     return torch, loader, calls
+
+
+def test_startup_reuses_verified_models_but_loads_independent_pipelines(tmp_path, startup_models, monkeypatch):
+    _, _, load_calls = startup_models
+    verification_calls = []
+    model_lock = {"models": "test-models"}
+
+    def verify(root, lock_path):
+        verification_calls.append((root, lock_path))
+        return model_lock, "test-model"
+
+    monkeypatch.setattr("app.engine.verify_models", verify)
+    settings = Settings(model_root=tmp_path, model_lock=tmp_path / "lock.json", device="cpu")
+    first = SpeechEngine(settings)
+    second = SpeechEngine(settings, verified_models=(first.lock, first.model_id))
+
+    assert verification_calls == [(settings.model_root, settings.model_lock)]
+    assert first.lock is second.lock is model_lock
+    assert first.model_id == second.model_id == "test-model"
+    assert first.pipeline is not second.pipeline
+    assert [role for role, _, _ in load_calls] == ["asr", "vad", "punc", "speaker"] * 2
 
 
 @pytest.mark.parametrize(("mmap", "punc_zip"), [(False, True), (True, True), (True, False)])

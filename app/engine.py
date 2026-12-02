@@ -17,7 +17,7 @@ SENSEVOICE_TAG = re.compile(r"<\|[^|]*\|>")
 
 
 class SpeechEngine:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, verified_models: tuple[dict, str] | None = None):
         # Keep model imports in initialization so API tests need no model dependencies.
         import torch
         from funasr import AutoModel
@@ -32,8 +32,12 @@ class SpeechEngine:
             # Check kernel execution as well as driver/device visibility.
             torch.ones(1, device=device).sum().item()
             logger.info("Using GPU: %s; torch=%s CUDA=%s", torch.cuda.get_device_name(device), torch.__version__, torch.version.cuda)
-        self.lock, self.model_id = verify_models(settings.model_root, settings.model_lock)
-        torch.set_num_threads(settings.cpu_threads)
+        # An engine pool can share verification for the same model paths.
+        if verified_models is None:
+            verified_models = verify_models(settings.model_root, settings.model_lock)
+        self.lock, self.model_id = verified_models
+        if torch.get_num_threads() != settings.cpu_threads:
+            torch.set_num_threads(settings.cpu_threads)
         checkpoint_loading = mapped_checkpoints(settings.model_root) if settings.model_checkpoint_mmap else nullcontext()
         with checkpoint_loading:
             self.pipeline = AutoModel(

@@ -9,6 +9,7 @@ from app.cpu_resources import available_cpu_threads, available_memory_bytes
 MAX_TRANSCRIPTION_SECONDS = 6 * 60 * 60
 DEFAULT_MAX_UPLOAD_MB = 1024
 DEFAULT_CPU_THREADS = 4
+DEFAULT_MAX_PENDING_TASKS = 16
 # Each CPU worker loads its own models. Leave room for initialization and inference.
 AUTO_WORKER_MEMORY_BYTES = 4 * 2**30
 
@@ -29,7 +30,7 @@ class Settings:
     batch_size_s: int = 120
     max_speakers: int = 15
     voiceprint_threshold: float = 0.5
-    max_pending_tasks: int = 16
+    max_pending_tasks: int = DEFAULT_MAX_PENDING_TASKS
     max_task_result_mb: int = 16
     task_status_ttl_seconds: int = 3600
     task_history_limit: int = 1024
@@ -106,7 +107,7 @@ class Settings:
             batch_size_s=int(os.getenv("BATCH_SIZE_S", "120")),
             max_speakers=int(os.getenv("MAX_SPEAKERS", "15")),
             voiceprint_threshold=float(os.getenv("VOICEPRINT_THRESHOLD", "0.5")),
-            max_pending_tasks=int(os.getenv("MAX_PENDING_TASKS", "16")),
+            max_pending_tasks=int(os.getenv("MAX_PENDING_TASKS", str(max(DEFAULT_MAX_PENDING_TASKS, cpu_workers)))),
             max_task_result_mb=int(os.getenv("MAX_TASK_RESULT_MB", "16")),
             task_status_ttl_seconds=int(os.getenv("TASK_STATUS_TTL_SECONDS", "3600")),
             task_history_limit=int(os.getenv("TASK_HISTORY_LIMIT", "1024")),

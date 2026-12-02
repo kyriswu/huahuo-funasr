@@ -1,10 +1,12 @@
 from contextlib import asynccontextmanager
+from functools import partial
 import logging
 from queue import Empty, SimpleQueue
 import secrets
 import time
 from typing import Annotated, BinaryIO
 
+from anyio import create_task_group
 from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -74,7 +76,7 @@ class InferenceRoute(APIRoute):
 
         async def route(request: Request):
             state = request.app.state
-            if not state.ready:
+            if not state.ready_engines:
                 raise HTTPException(503, "Models are not ready")
             replay = self.path == "/v1/tasks" and state.tasks.check_submission(request.headers.get("Idempotency-Key"))
             engine = None
@@ -144,41 +146,66 @@ class RequestGuard:
         await self.app(scope, bounded_receive, send)
 
 
-def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, callback_sender=None) -> FastAPI:
+def create_app(settings: Settings | None = None, engine_factory=None, callback_sender=None) -> FastAPI:
     settings = settings or Settings.from_env()
+    engine_factory = SpeechEngine if engine_factory is None else engine_factory
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        application.state.ready = False
+        state = application.state
+        state.ready_engines = 0
         started = time.monotonic()
-        metrics = application.state.metrics = Metrics()
-        server = application.state.metrics_server = (
+        metrics = state.metrics = Metrics()
+        server = state.metrics_server = (
             metrics.listen(settings.metrics_port) if settings.metrics_port is not None else None
         )
         try:
-            engines = await run_in_threadpool(lambda: [engine_factory(settings) for _ in range(settings.cpu_workers)])
-            engine = engines[0]
-            if settings.device == "cpu":
-                logger.info("Started %d CPU inference workers with %d threads each", settings.cpu_workers, settings.cpu_threads)
-            application.state.engine = engine
-            application.state.store = VoiceprintStore(settings.data_dir / "voiceprints", engine.model_id)
-            slots = application.state.inference_engines = SimpleQueue()
-            for loaded_engine in engines:
-                slots.put_nowait(loaded_engine)
-            tasks = application.state.tasks = TaskManager(
-                settings, metrics, process_task_audio, lambda engine: release_engine(application.state, engine), callback_sender,
+            engine = state.engine = await run_in_threadpool(engine_factory, settings)
+            state.store = VoiceprintStore(settings.data_dir / "voiceprints", engine.model_id)
+            slots = state.inference_engines = SimpleQueue()
+            tasks = state.tasks = TaskManager(
+                settings, metrics, process_task_audio, lambda engine: release_engine(state, engine), callback_sender,
             )
-            metrics.inference_capacity.set(len(engines))
+
+            def publish_engine(loaded_engine):
+                slots.put_nowait(loaded_engine)
+                state.ready_engines += 1
+                metrics.inference_capacity.set(state.ready_engines)
+                if settings.device == "cpu":
+                    logger.info("CPU inference workers ready: %d/%d (%d threads each)",
+                                state.ready_engines, settings.cpu_workers, settings.cpu_threads)
+
+            async def load_remaining():
+                load_engine = partial(engine_factory, settings)
+                if engine_factory is SpeechEngine:
+                    load_engine = partial(load_engine, verified_models=(engine.lock, engine.model_id))
+                while 0 < state.ready_engines < settings.cpu_workers:
+                    index = state.ready_engines + 1
+                    try:
+                        loaded_engine = await run_in_threadpool(load_engine)
+                    except Exception:
+                        logger.exception("Failed to load CPU inference worker %d/%d; continuing with %d ready workers",
+                                         index, settings.cpu_workers, state.ready_engines)
+                        break
+                    if not state.ready_engines:
+                        return
+                    publish_engine(loaded_engine)
+
             metrics.attach_engine(engine, settings.device)
+            publish_engine(engine)
             metrics.startup.set(time.monotonic() - started)
-            application.state.ready = True
             metrics.ready.set(1)
-            try:
-                yield
-            finally:
-                application.state.ready = False
-                metrics.ready.set(0)
-                await run_in_threadpool(tasks.close)
+            async with create_task_group() as loaders:
+                if settings.cpu_workers > 1:
+                    loaders.start_soon(load_remaining)
+                try:
+                    yield
+                finally:
+                    state.ready_engines = 0
+                    metrics.ready.set(0)
+                    metrics.inference_capacity.set(0)
+                    # Drain work already in progress. The loader will not publish or start another engine.
+                    await run_in_threadpool(tasks.close)
         finally:
             if server is not None:
                 await run_in_threadpool(server.shutdown)
@@ -188,7 +215,7 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
         title="FunASR SenseVoiceSmall 离线语音服务", version="2.0.0", lifespan=lifespan,
         description="离线转写、说话人时间段标注、声纹注册与比对。所有时间戳单位为毫秒；相似度为余弦分数。",
     )
-    application.state.ready = False
+    application.state.ready_engines = 0
     application.add_middleware(RequestGuard, settings=settings)
     inference = APIRouter(route_class=InferenceRoute)
 
@@ -283,10 +310,12 @@ def create_app(settings: Settings | None = None, engine_factory=SpeechEngine, ca
         return {"status": "ok"}
 
     @application.get("/readyz", include_in_schema=False)
-    async def ready(request: Request):
-        if not request.app.state.ready:
+    async def ready(request: Request, response: Response):
+        count = request.app.state.ready_engines
+        if not count:
             raise HTTPException(503, "Models are not ready")
-        return {"status": "ready", "device": settings.device, "max_concurrency": settings.cpu_workers}
+        response.headers["Cache-Control"] = "no-store"
+        return {"status": "ready", "device": settings.device, "max_concurrency": count}
 
     @inference.post("/v1/transcriptions", dependencies=[Depends(check_token)], summary="同步转写",
                     description="直接返回结果。传入 callback_url 时，返回 202 和任务 ID 并异步发送签名事件。",

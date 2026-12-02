@@ -21,8 +21,8 @@ class Metrics:
         self.registry = CollectorRegistry()
         ProcessCollector(registry=self.registry)
         self.ready = Gauge("funasr_ready", "Whether FunASR is ready to accept requests.", registry=self.registry)
-        self.startup = Gauge("funasr_startup_duration_seconds", "Model and service startup time.", registry=self.registry)
-        self.inference_capacity = Gauge("funasr_inference_capacity", "Inference slots in this process.", registry=self.registry)
+        self.startup = Gauge("funasr_startup_duration_seconds", "Time until the first inference slot is ready.", registry=self.registry)
+        self.inference_capacity = Gauge("funasr_inference_capacity", "Loaded inference slots in this process.", registry=self.registry)
         self.inference_active = Gauge("funasr_inference_active", "Inference requests holding a slot.", registry=self.registry)
         self.inference_rejected = Counter("funasr_inference_rejected", "Requests rejected because all slots were busy.",
                                           registry=self.registry)

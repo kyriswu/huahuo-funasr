@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import threading
+import time
 
 from fastapi.testclient import TestClient
 import numpy as np
@@ -8,6 +9,7 @@ import pytest
 from app.audio import AudioError, decode_audio
 from app.main import create_app
 from app.settings import Settings
+from app.tasks import TaskManager
 from conftest import wav_bytes
 
 
@@ -131,6 +133,130 @@ def test_transcription_duration_limit_accepts_boundary(tmp_path):
         assert client.app.state.engine.counts == [None]
 
 
+def wait_for_capacity(client, expected):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        response = client.get("/readyz")
+        if response.status_code == 200 and response.json()["max_concurrency"] == expected:
+            assert response.headers["Cache-Control"] == "no-store"
+            return
+        time.sleep(0.01)
+    pytest.fail(f"Inference did not reach ready capacity {expected}")
+
+
+def test_cpu_accepts_and_delivers_before_remaining_engines_load(tmp_path, audio_bytes, monkeypatch):
+    loaded = []
+    loading_second, loading_third = threading.Event(), threading.Event()
+    finish_second, finish_third = threading.Event(), threading.Event()
+    callback = threading.Event()
+    model_lock = {}
+
+    def make_engine(settings, *, verified_models=None):
+        index = len(loaded)
+        if index == 0:
+            assert verified_models is None
+        else:
+            assert verified_models == (model_lock, FakeEngine.model_id)
+        if index == 1:
+            loading_second.set()
+            assert finish_second.wait(5), "Startup waited for the second engine"
+        elif index == 2:
+            loading_third.set()
+            assert finish_third.wait(5), "Startup waited for the third engine"
+        engine = FakeEngine(settings)
+        engine.lock = model_lock
+        loaded.append(engine)
+        return engine
+
+    def send(*args):
+        callback.set()
+        return 204
+
+    settings = Settings(device="cpu", cpu_workers=3, data_dir=tmp_path, callback_secret="test-signing-key",
+                        callback_allowed_origins=("https://receiver.example",))
+    monkeypatch.setattr("app.main.SpeechEngine", make_engine)
+    with TestClient(create_app(settings, callback_sender=send)) as client:
+        try:
+            assert loading_second.wait(5)
+            wait_for_capacity(client, 1)
+            assert not loading_third.is_set()
+            accepted = client.post("/v1/tasks", files={"file": ("a.wav", audio_bytes)},
+                                   data={"callback_url": "https://receiver.example/hook"})
+            assert accepted.status_code == 202
+            assert callback.wait(5)
+            assert loaded[0].counts == [None]
+
+            finish_second.set()
+            assert loading_third.wait(5)
+            wait_for_capacity(client, 2)
+            assert client.app.state.metrics.registry.get_sample_value("funasr_inference_capacity") == 2
+            finish_third.set()
+            wait_for_capacity(client, 3)
+        finally:
+            finish_second.set()
+            finish_third.set()
+
+
+def test_cpu_keeps_serving_if_a_background_engine_fails(tmp_path, audio_bytes, caplog):
+    attempted = []
+
+    def make_engine(settings):
+        attempted.append(settings)
+        if len(attempted) == 2:
+            raise RuntimeError("second model did not load")
+        return FakeEngine(settings)
+
+    settings = Settings(device="cpu", cpu_workers=3, data_dir=tmp_path)
+    with TestClient(create_app(settings, make_engine)) as client:
+        wait_for_capacity(client, 1)
+        response = client.post("/v1/transcriptions", files={"file": ("a.wav", audio_bytes)})
+        assert response.status_code == 200
+    assert len(attempted) == 2
+    assert "Failed to load CPU inference worker 2/3" in caplog.text
+
+
+def test_shutdown_stops_publishing_and_loading_cpu_engines(tmp_path, monkeypatch):
+    attempted = []
+    loading, finish = threading.Event(), threading.Event()
+    stop, closing = threading.Event(), threading.Event()
+
+    def make_engine(settings):
+        attempted.append(settings)
+        if len(attempted) == 2:
+            loading.set()
+            assert finish.wait(5)
+        return FakeEngine(settings)
+
+    close = TaskManager.close
+
+    def close_tasks(tasks):
+        closing.set()
+        close(tasks)
+
+    monkeypatch.setattr(TaskManager, "close", close_tasks)
+    app = create_app(Settings(device="cpu", cpu_workers=3, data_dir=tmp_path), make_engine)
+
+    def serve():
+        with TestClient(app):
+            assert stop.wait(5)
+
+    with ThreadPoolExecutor(1) as executor:
+        service = executor.submit(serve)
+        try:
+            assert loading.wait(5)
+            stop.set()
+            assert closing.wait(5)
+            assert app.state.metrics.registry.get_sample_value("funasr_inference_capacity") == 0
+            with pytest.raises(TimeoutError):
+                service.result(timeout=0.1)
+        finally:
+            stop.set()
+            finish.set()
+        service.result(timeout=5)
+    assert len(attempted) == 2
+    assert app.state.metrics.registry.get_sample_value("funasr_inference_capacity") == 0
+
+
 def test_auto_cpu_slots_process_parallel_transcriptions(tmp_path, audio_bytes, monkeypatch):
     monkeypatch.setenv("DEVICE", "cpu")
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
@@ -153,7 +279,7 @@ def test_auto_cpu_slots_process_parallel_transcriptions(tmp_path, audio_bytes, m
             return {"text": str(speaker_count)}
 
     with TestClient(create_app(engine_factory=ParallelEngine)) as client, ThreadPoolExecutor(2) as executor:
-        assert client.get("/readyz").json()["max_concurrency"] == 2
+        wait_for_capacity(client, 2)
 
         def submit(count):
             return client.post("/v1/transcriptions", files={"file": ("a.wav", audio_bytes)},

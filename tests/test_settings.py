@@ -35,6 +35,23 @@ def test_cpu_concurrency_follows_pod_quota(cpu_cgroup_files, quota, workers, thr
     assert (settings.cpu_workers, settings.cpu_threads) == (workers, threads)
 
 
+@pytest.mark.parametrize(("cores", "memory_gib", "workers", "task_slots"), [
+    (16, 16, 4, 16), (32, 32, 8, 16), (64, 64, 16, 16), (128, 128, 32, 32), (128, 16, 4, 16),
+])
+def test_auto_cpu_capacity_and_result_limit_scale_with_pod(cores, memory_gib, workers, task_slots, monkeypatch):
+    monkeypatch.setenv("DEVICE", "cpu")
+    monkeypatch.setenv("CPU_THREADS", "auto")
+    monkeypatch.setenv("CPU_WORKERS", "auto")
+    monkeypatch.delenv("MAX_PENDING_TASKS", raising=False)
+    monkeypatch.setattr("app.settings.available_cpu_threads", lambda: cores)
+    monkeypatch.setattr("app.settings.available_memory_bytes", lambda: memory_gib * 2**30)
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads, settings.max_pending_tasks) == (workers, 4, task_slots)
+
+    monkeypatch.setenv("MAX_PENDING_TASKS", "24")
+    assert Settings.from_env().max_pending_tasks == 24
+
+
 def test_cpu_threads_use_tighter_ancestor_quota_or_affinity(cpu_cgroup_files, monkeypatch):
     proc, mount = cpu_cgroup_files
     (proc / "cgroup").write_text("0::/kubepods/pod1/container1\n")

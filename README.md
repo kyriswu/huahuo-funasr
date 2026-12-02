@@ -22,7 +22,7 @@ GPU 版使用 CUDA 12.8。宿主机需要兼容的 NVIDIA 驱动、NVIDIA Contai
 docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
 ```
 
-启动时校验并加载全部模型文件，加载成功后 `/readyz` 返回 200。GPU 版要求 CUDA 可用。
+启动时校验一次全部模型文件。第一路模型加载成功后 `/readyz` 返回 200，CPU 的其余推理路数在后台逐路加载。模型和校验清单应在 Pod 生命周期内保持固定，更新时请使用新镜像或新只读挂载并重启 Pod。GPU 版要求 CUDA 可用。
 
 ARM64 测试节点使用对应的 CPU 构建。
 
@@ -45,7 +45,7 @@ resources:
     memory: 12Gi
 ```
 
-内存充足时，4、8、16、32 核分别开 1、2、4、8 路。每路加载独立模型，自动配置按每路 4 GiB 估算内存预算，受可见的 cgroup 内存上限和机器内存限制，至少保留一路。例如 8 核、6 GiB 时会开一路。用业务中最长的录音验证实际内存峰值。
+内存充足时，16、32、64、128 核的目标分别是 4、8、16、32 路。每路加载独立模型，自动配置按每路 4 GiB 估算内存预算，受可见的 cgroup 内存上限和机器内存限制，至少保留一路。例如 8 核、6 GiB 时会开一路。用业务中最长的录音验证实际内存峰值。
 
 `requests.cpu` 用于调度。没有可见的 CPU 配额时，服务使用进程可用核心数。调整 Pod 规格后，服务将在下次启动时重新检测，日志会显示推理路数和线程数。可用 `CPU_WORKERS` 或 `CPU_THREADS` 的整数值手动调整。指定线程数并保持自动路数时，服务按指定线程数计算每路所需的 CPU 预算。
 
@@ -66,9 +66,9 @@ python -m scripts.benchmark_cpu --workers 2 --threads 1 --file /data/sample.wav
 
 单份音频默认最多六小时（`21600` 秒），可通过 `MAX_AUDIO_SECONDS` 调低上限。单文件默认最多 1024 MiB，上传和解码临时文件在解码结束后清理。
 
-`GET /readyz` 在模型就绪时返回 `status`、`device` 和 `max_concurrency`。`max_concurrency` 是单个进程的推理槽位数，转写、声纹注册、识别和核验共享。每个推理请求在接收上传正文前占用一个槽位，槽位忙时返回 `429` 和 `Retry-After: 2`。
+`GET /readyz` 在至少一路模型就绪后返回 `status`、`device` 和 `max_concurrency`。`max_concurrency` 是当前已加载的推理槽位总数，包含正在使用的槽位，随后台加载完成逐步增加。若后台加载失败，服务继续使用已就绪的槽位，并在日志记录失败。转写和声纹接口共享槽位，每个推理请求在接收上传正文前占用一个槽位，槽位忙时返回 `429` 和 `Retry-After: 2`。
 
-`huahuo-server` 按业务任务 ID 持久化队列和原始音频引用，待 `/readyz` 返回 `200` 后按实例容量投递。FunASR 接单后直接运行，遇到 `429` 时可由业务端退避重试。队列和在途任务清空且结果已确认后，再进入缩容倒计时。
+`huahuo-server` 按业务任务 ID 持久化队列和原始音频引用，待 `/readyz` 返回 `200` 后按轮询到的实例容量投递。FunASR 接单后直接运行，遇到 `429` 时可由业务端退避重试。队列和在途任务清空且结果已确认后，再进入缩容倒计时。Prometheus 的 `funasr_startup_duration_seconds` 记录到第一路就绪的时间，`funasr_inference_capacity` 报告当前就绪路数。
 
 同一个 Pod 上，`POST /v1/tasks` 使用相同 `Idempotency-Key`、音频和参数重试时会返回原任务 ID。音频或参数冲突返回 `409`。提交响应丢失时可用同一提交键重试，幂等记录与任务状态一起保留。
 
@@ -261,7 +261,7 @@ python3 -m venv .venv-deploy
 | `CALLBACK_ALLOWED_ORIGINS` | 空 | 允许回调的来源列表，逗号分隔 |
 | `CALLBACK_SECRET` | 空 | 与接收端共享的 HMAC 密钥 |
 | `CALLBACK_TIMEOUT_SECONDS` | `10` | 回调连接及读写的 socket 超时，单位秒 |
-| `MAX_PENDING_TASKS` | `16` | 在途和待确认结果总数上限 |
+| `MAX_PENDING_TASKS` | `16` 与配置的推理路数中的较大值 | 在途和待确认结果总数上限 |
 | `MAX_TASK_RESULT_MB` | `16` | 结果事件大小上限，单位 MiB，超限时生成 `result_unavailable` 失败事件 |
 | `TASK_STATUS_TTL_SECONDS` | `3600` | 确认后的简要状态保留秒数 |
 | `TASK_HISTORY_LIMIT` | `1024` | 确认后的简要状态保留条数上限 |
