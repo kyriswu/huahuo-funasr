@@ -36,7 +36,7 @@ def test_cpu_concurrency_follows_pod_quota(cpu_cgroup_files, quota, workers, thr
 
 
 @pytest.mark.parametrize(("cores", "memory_gib", "workers", "task_slots"), [
-    (16, 16, 4, 16), (32, 32, 8, 16), (64, 64, 16, 16), (128, 128, 32, 32), (128, 16, 4, 16),
+    (16, 16, 2, 16), (32, 32, 4, 16), (64, 64, 8, 16), (128, 128, 16, 16), (128, 16, 2, 16), (128, 256, 32, 32),
 ])
 def test_auto_cpu_capacity_and_result_limit_scale_with_pod(cores, memory_gib, workers, task_slots, monkeypatch):
     monkeypatch.setenv("DEVICE", "cpu")
@@ -118,7 +118,7 @@ def test_auto_workers_read_v1_memory_controller(cpu_cgroup_files):
     (proc / "mountinfo").write_text(f"31 22 0:28 /kubepods {mount} ro - cgroup cgroup rw,memory\n")
     group = mount / "pod1"
     group.mkdir()
-    (group / "memory.limit_in_bytes").write_text(f"{12 * 2**30}\n")
+    (group / "memory.limit_in_bytes").write_text(f"{24 * 2**30}\n")
     settings = Settings.from_env()
     assert (settings.cpu_workers, settings.cpu_threads) == (3, 4)
 

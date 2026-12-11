@@ -2,7 +2,7 @@
 
 使用 `POST /v1/tasks` 提交异步转写，传入 `callback_url` 让 FunASR 投递签名事件，也可按任务 ID 查询结果。业务端持久化任务和结果。单份转写音频默认最多六小时（`21600` 秒），可用 `MAX_AUDIO_SECONDS` 设置更短上限。
 
-请选择SenseVoiceSmall GPU 镜像摘要，用于驱动兼容的 A10 整卡。ECS 需要 NVIDIA 驱动和 NVIDIA Container Toolkit，镜像自带 CUDA 运行库。 [镜像发布与 GPU 接入](ask.md#镜像发布) · [2026-11-14 历史发布](release-acr-20261114.md)
+请选择Fun-ASR-Nano GPU 镜像摘要，用于驱动兼容的 A10 整卡。ECS 需要 NVIDIA 驱动和 NVIDIA Container Toolkit，镜像自带 CUDA 运行库。 [镜像发布与 GPU 接入](ask.md#镜像发布) · [2026-11-14 历史发布](release-acr-20261114.md)
 
 ## 启动
 

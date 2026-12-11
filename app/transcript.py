@@ -1,132 +1,114 @@
-"""Reconcile SenseVoice text with FunASR's timed CT-Transformer speaker segments."""
+"""Bind Nano's native text and CTC timing to CAM++ turns before splitting sentences."""
 
-from bisect import bisect_left
-from collections.abc import Iterator
+from bisect import bisect_right
 from dataclasses import dataclass
+import math
 import re
 import unicodedata
-
-
-_TAG = re.compile(r"<\|[^|]*\|>")
-_DISPLACED_MARKS = "，,。.!！?？、;；:："
-_MARKS = _DISPLACED_MARKS + "…"
-_CLOSING = "”’」』》】）)]"
-_ENDING = tuple(_MARKS + _CLOSING)
-_LEADING_MARK = rf"(?:\.(?![\d.])|[{_DISPLACED_MARKS.replace('.', '')}])"
-_PREFIX = re.compile(rf"^{_LEADING_MARK}(?:\s*{_LEADING_MARK})*[{re.escape(_CLOSING)}]*")
-_NUMBER = re.compile(r"[-+−＋－]?(?:[.．]\d+|\d+(?:[.．:：/－-]\d+|,\d{3}(?!\d))*)")
-_SPACE = re.compile(r"\s*")
-_CLUSTER = re.compile(rf"[{_DISPLACED_MARKS}](?:\s*[{_DISPLACED_MARKS}])+")
-
-
-def _clean(text: str | list[str] | None) -> str:
-    # The SDK's timestamp-alignment fallback can return a list of words.
-    if isinstance(text, list):
-        text = " ".join(text)
-    return _TAG.sub("", text or "").strip()
-
-
-def _collapse(match: re.Match[str]) -> str:
-    # Keep ellipses and expressive question/exclamation pairs. A sentence
-    # terminator outranks a neighbouring comma, including across SDK rows.
-    marks = "".join(match.group().split())
-    if "..." in marks:
-        return "..."
-    emphatic = {}
-    for mark in marks:
-        if mark in "！？!?":
-            emphatic.setdefault(unicodedata.normalize("NFKC", mark), mark)
-    return "".join(emphatic.values()) or next((c for c in marks if c in "。."), marks[0])
-
-
-def _only_marks(text: str) -> bool:
-    return all(c.isspace() or unicodedata.category(c).startswith("P") for c in text)
 
 
 @dataclass
 class TranscriptPart:
     text: str
-    suggestion: str
-    gap: str
-    start: int
-    end: int
-    speaker: int | None
+    speaker: int
     stamps: list[list[int]]
+    gap: str = ""
 
-    def extend(self, other: "TranscriptPart") -> None:
-        self.end = other.end
-        self.stamps.extend(other.stamps)
+    @property
+    def start(self):
+        return self.stamps[0][0]
 
-
-def _parts(raw: dict) -> Iterator[TranscriptPart]:
-    """Recover native slices. A CT suffix is a suggestion, never a source character."""
-    source = _clean(raw.get("raw_text", ""))
-    numbers = iter(_NUMBER.finditer(source))
-    number = next(numbers, None)
-    offset = 0
-    previous = None
-    for item in raw.get("sentence_info", []):
-        rendered = _clean(item.get("text", item.get("sentence", "")))
-        native = _clean(item.get("raw_text", ""))
-        suffix = rendered[len(native):]
-        if not native or not rendered.startswith(native) or suffix.strip(_MARKS):
-            native, suffix = rendered, ""
-        # A verified offset distinguishes a split number from two nearby numbers.
-        start = _SPACE.match(source, offset).end()
-        if not source.startswith(native, start):
-            source, offset, start, number = "", 0, 0, None
-        gap = source[offset:start]
-        offset = start + len(native) if source else 0
-        while number and number.end() <= start:
-            number = next(numbers, None)
-        speaker = item.get("spk")
-        part = TranscriptPart(
-            native, suffix, gap, int(item["start"]), int(item["end"]),
-            int(speaker) if speaker is not None else None, list(item.get("timestamp", [])),
-        )
-        if previous is not None:
-            if number and number.start() < start < number.end():
-                if previous.speaker == part.speaker:
-                    previous.text += part.text
-                    previous.suggestion = part.suggestion
-                    previous.extend(part)
-                    continue
-                previous.suggestion = ""
-            yield previous
-        previous = part
-    if previous is not None:
-        yield previous
+    @property
+    def end(self):
+        return self.stamps[-1][1]
 
 
-def _move_prefix(raw: dict, previous: TranscriptPart, part: TranscriptPart, prefix: str) -> None:
-    """Only transfer timestamps confirmed to belong to the punctuation itself."""
-    previous.text += prefix
-    rest = part.text[len(prefix):]
-    part.gap = _SPACE.match(rest).group() or part.gap
-    part.text = rest.lstrip()
-    words, stamps = raw.get("words", []), raw.get("timestamp", [])
-    if not part.stamps or len(words) != len(stamps):
-        return
-    start = bisect_left(stamps, part.stamps[0])
-    count = 0
-    while count < len(part.stamps) - 1 and prefix:
-        index = start + count
-        if index >= len(words) or part.stamps[count] != stamps[index]:
-            break
-        word = words[index]
-        if not word or not prefix.startswith(word):
-            break
-        count += 1
-        prefix = prefix[len(word):].lstrip()
-    if count:
-        previous.stamps.extend(part.stamps[:count])
-        previous.end = previous.stamps[-1][1]
-        part.stamps = part.stamps[count:]
-        part.start = part.stamps[0][0]
+# A CTC frame is 60 ms. Padding the final frame may extend it beyond the VAD cut.
+_FRAME_MS = 60
+_CLOSERS = "”’」』》】）)]\"'"
+_END = re.compile(r"[。！？!?；;]|(?<!\.)\.(?![.\d])")
+_REPEATED = re.compile(r"[。，、,]{2,}")
+_LEADING = re.compile(r"^(?:[。，、,；;：:！？!?]|\.(?![.\d]))+\s*")
+
+
+def _offsets(text, values, tokenizer):
+    tokens = [v["token"] for v in values]
+    if "".join(tokens) == text:
+        offsets = [0]
+        for token in tokens:
+            offsets.append(offsets[-1] + len(token))
+        return offsets
+    # A rare UTF-8 character can span multiple BPE ids, each decoded as U+FFFD
+    # by FunASR. Decode the complete sequence, preserving every original frame.
+    if tokenizer is None:
+        raise RuntimeError("Nano token/text mismatch")
+    decoded, offsets = tokenizer.encoding.decode_with_offsets(tokenizer.encode(text))
+    if decoded != text or len(offsets) != len(tokens):
+        raise RuntimeError("Nano token/text mismatch")
+    return [*offsets, len(text)]
+
+
+def _timings(values, start, end):
+    times = []
+    previous = start
+    for item in values:
+        left, right = item["start_time"], item["end_time"]
+        if not (math.isfinite(left) and math.isfinite(right) and 0 <= left <= right):
+            raise RuntimeError("Nano returned invalid CTC timestamps")
+        a, b = start + round(left * 1000), start + round(right * 1000)
+        if a < previous or b > end + _FRAME_MS:
+            raise RuntimeError("Nano CTC timestamps outside the speech interval")
+        times.append([min(a, end), min(b, end)])
+        previous = times[-1][1]
+    return times
+
+
+def _spoken(piece):
+    return any(not c.isspace() and not unicodedata.category(c).startswith("P") for c in piece)
+
+
+def _boundaries(text, offsets, times, turns, starts):
+    """Yield row starts. A pause, a speaker change or a native sentence end may split."""
+    speaker = None
+    pending = None
+    row_start = 0
+    sentence_end = False
+    for i, (a, b) in enumerate(times):
+        left, right = offsets[i:i+2]
+        token = text[left:right]
+        if not token or token.isspace() or token.strip()[0] in "“‘「『《【（([":
+            if pending is None:
+                pending = i
+            if not _spoken(token):
+                continue
+        if _spoken(token):
+            first = i if pending is None else pending
+            # Include all byte fragments in the midpoint of a multi-id character.
+            char_start = i
+            while char_start > first and offsets[char_start - 1] == left:
+                char_start -= 1
+            midpoint = (times[char_start][0] + b) / 2000
+            index = bisect_right(starts, midpoint) - 1
+            if index < 0 or midpoint > turns[index][1] + .01:
+                raise RuntimeError("Missing CAM++ turn for Nano token")
+            label = int(turns[index][2])
+            if speaker is None or label != speaker or sentence_end:
+                row_start = first if speaker is not None else 0
+                yield row_start, label
+            speaker, pending, sentence_end = label, None, False
+        tail = text[:right].rstrip().rstrip(_CLOSERS)
+        if not tail:
+            continue
+        pos = len(tail) - 1
+        # Never treat a decimal point or thousands separator as a sentence break.
+        if _END.match(text, pos):
+            sentence_end = True
+        elif tail[-1] in "，," and b - times[row_start][0] >= 4000:
+            if not (tail[-1] == "," and pos and text[pos-1].isdigit() and text[pos+1:pos+2].isdigit()):
+                sentence_end = True
 
 
 def _can_join(left: TranscriptPart, right: TranscriptPart) -> bool:
-    """Group brief continuations after speaker assignment, keeping distinct numbers apart."""
     before, after = left.text[-2:-1], right.text[:1]
     return (
         left.speaker is not None and left.speaker == right.speaker
@@ -135,47 +117,47 @@ def _can_join(left: TranscriptPart, right: TranscriptPart) -> bool:
         and min(len(left.text), len(right.text)) <= 12
         and len(left.text) + len(right.gap) + len(right.text) <= 48
         and left.text.endswith(("，", "、")) and before.isalnum() and after.isalnum()
-        and not (before.isdigit() and after.isdigit())
+        and not (before.isnumeric() and after.isnumeric())
     )
 
 
-def transcript_parts(raw: dict) -> tuple[str, list[TranscriptPart]]:
-    """Keep SDK speaker labels on speech and use the same text for rows and full text."""
-    if not raw.get("sentence_info"):
-        text = _clean(raw.get("raw_text") or raw.get("text", ""))
-        if _only_marks(text):
-            return "", []
-        return _CLUSTER.sub(_collapse, _PREFIX.sub("", text).lstrip()), []
-    rows = []
-    pending = []
-    for part in _parts(raw):
-        if _only_marks(part.text):
-            if rows:
-                rows[-1].text += part.text
-                rows[-1].extend(part)
-            else:
-                pending.extend(part.stamps)
-            continue
-        prefix = _PREFIX.match(part.text)
-        if prefix:
-            if rows:
-                _move_prefix(raw, rows[-1], part, prefix.group())
-            else:
-                part.text = part.text[prefix.end():].lstrip()
-        if pending:
-            part.start = pending[0][0]
-            part.stamps = pending + part.stamps
-            pending = []
-        rows.append(part)
-
+def group_short_clauses(rows: list[TranscriptPart]) -> list[TranscriptPart]:
+    """Fold brief continuations only after assigning speakers and absolute times."""
     grouped = []
     for row in rows:
-        row.text = _CLUSTER.sub(_collapse, row.text)
-        if not row.text.endswith(_ENDING):
-            row.text += row.suggestion
         if grouped and _can_join(grouped[-1], row):
             grouped[-1].text += row.gap + row.text
-            grouped[-1].extend(row)
+            grouped[-1].stamps.extend(row.stamps)
         else:
             grouped.append(row)
+    return grouped
+
+
+def transcript_parts(chunks, turns, tokenizer):
+    """Return display text and rows. VAD and CAM++ use milliseconds and seconds respectively."""
+    starts = [float(t[0]) for t in turns]
+    rows = []
+    for start, end, raw in chunks:
+        text = raw["text"]
+        if not _spoken(text):
+            continue
+        values = raw.get("timestamps")
+        if not values:
+            raise RuntimeError("Nano returned speech without CTC timestamps")
+        times = _timings(values, start, end)
+        offsets = _offsets(text, values, tokenizer)
+        cuts = list(_boundaries(text, offsets, times, turns, starts))
+        if rows and times[0][0] < rows[-1].end:
+            raise RuntimeError("Nano timestamps overlap between speech intervals")
+        gap = " " if rows else ""
+        for j, (first, label) in enumerate(cuts):
+            last = cuts[j+1][0] if j+1 < len(cuts) else len(times)
+            piece = text[offsets[first]:offsets[last]]
+            piece = _REPEATED.sub(lambda m: "。" if "。" in m[0] else m[0][0], piece)
+            if first == 0:
+                piece = _LEADING.sub("", piece.lstrip())
+            gap += piece[:len(piece) - len(piece.lstrip())]
+            rows.append(TranscriptPart(piece.strip(), label, times[first:last], gap))
+            gap = piece[len(piece.rstrip()):]
+    grouped = group_short_clauses(rows)
     return "".join(row.gap + row.text for row in grouped).strip(), grouped

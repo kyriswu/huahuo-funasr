@@ -92,9 +92,9 @@ WORKDIR /opt/app
 COPY --chown=app:app app/ app/
 COPY --chown=app:app scripts/ scripts/
 COPY --from=models /build/model-lock.json /opt/app/model-lock.json
-LABEL org.opencontainers.image.title="FunASR SenseVoiceSmall offline speech service" \
+LABEL org.opencontainers.image.title="Fun-ASR-Nano offline speech service" \
       org.opencontainers.image.description="Offline ASR, speaker diarization and confirmed result delivery" \
-      org.opencontainers.image.version="2.0.0" \
+      org.opencontainers.image.version="2.1.0" \
       org.opencontainers.image.source="https://github.com/modelscope/FunASR" \
       io.funasr.upstream.revision="be264e9382b4fef735536f3d278ee14514098a1a"
 USER 10001:10001
@@ -145,4 +145,4 @@ if profile == "gpu":
 verify_models(Path("/opt/models"), Path("/opt/app/model-lock.json"))
 PY
 
-FROM configured-runtime AS production
+FROM release AS production

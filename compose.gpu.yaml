@@ -1,6 +1,6 @@
 services:
   funasr:
-    image: funasr-eci:sensevoicesmall-gpu
+    image: funasr-eci:nano-gpu
     build:
       args:
         BUILD_PROFILE: gpu

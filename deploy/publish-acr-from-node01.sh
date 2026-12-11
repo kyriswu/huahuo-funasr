@@ -9,9 +9,10 @@ fail() {
 }
 
 arch=${3-arm64}
-if [[ $# -lt 2 || $# -gt 3 || ! "$1" =~ ^[0-9a-f]{40}$ || "$2" != cpu ||
+if [[ $# -lt 2 || $# -gt 3 || ! "$1" =~ ^[0-9a-f]{40}$ ||
+      ( "$2" != cpu && "$2" != gpu ) || ( "$2" == gpu && "$arch" != amd64 ) ||
       ( "$arch" != amd64 && "$arch" != arm64 ) ]]; then
-  printf '%s\n' 'Usage: publish-acr-from-node01.sh MAIN_COMMIT_SHA cpu [amd64|arm64]' >&2
+  printf '%s\n' 'Usage: publish-acr-from-node01.sh MAIN_COMMIT_SHA {cpu [amd64|arm64] | gpu amd64}' >&2
   exit 2
 fi
 
@@ -92,7 +93,7 @@ if [[ -n "$source_pin" && -r "$source_cache/funasr.tar.gz" ]]; then
 fi
 
 # Include the private temporary directory's suffix to avoid reusing an attempt's tag.
-image=$repository:sensevoicesmall-$profile-$arch-$sha-${workdir##*.}
+image=$repository:nano-$profile-$arch-$sha-${workdir##*.}
 deadline=$((SECONDS + 4350))
 build_image() {
   local remaining=$((deadline - SECONDS))

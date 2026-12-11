@@ -6,8 +6,10 @@ from pathlib import Path, PurePosixPath
 def verify_models(root: Path, lock_path: Path) -> tuple[dict, str]:
     """Verify every baked file against the reviewed model lock, not hub aliases."""
     lock = json.loads(lock_path.read_text())
-    if lock.get("schema_version") != 1 or set(lock["models"]) != {"asr", "vad", "punc", "speaker"}:
+    if lock.get("schema_version") != 1 or set(lock["models"]) != {"asr", "vad", "speaker"}:
         raise ValueError("Invalid model lock")
+    if lock["models"]["asr"]["repo"] != "FunAudioLLM/Fun-ASR-Nano-2512":
+        raise ValueError("Expected a Fun-ASR-Nano-2512 model lock")
     manifest = json.loads((root / "manifest.json").read_text())
     if manifest != lock:
         raise ValueError("Model manifest does not match this service's model lock")

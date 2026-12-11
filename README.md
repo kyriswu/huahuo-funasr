@@ -1,8 +1,8 @@
-# FunASR SenseVoiceSmall 离线语音服务
+# Fun-ASR-Nano 离线语音服务
 
-基于 [modelscope/FunASR](https://github.com/modelscope/FunASR) 构建 Linux amd64 和 arm64 的 CPU 镜像，以及 Linux amd64 的 GPU 镜像。两版共用 SenseVoiceSmall、FSMN-VAD、CT-Transformer 标点和 CAM++ 模型，推理可以完全断网。提供同步转写，以及支持签名回调和按任务 ID 领取结果的异步接口。业务任务由调用方持久化和调度。
+基于 [modelscope/FunASR](https://github.com/modelscope/FunASR) 构建 Linux amd64 和 arm64 的 CPU 镜像，以及 Linux amd64 的 GPU 镜像。两版共用 Fun-ASR-Nano-2512、FSMN-VAD 和 CAM++ 模型，推理可以完全断网。提供同步转写，以及支持签名回调和按任务 ID 领取结果的异步接口。业务任务由调用方持久化和调度。
 
-前期用 CPU 测试。Fun-ASR-Nano 将在后续接入线上 GPU 服务。产品热词留到需求明确后实现。
+两种镜像只加载 Fun-ASR-Nano-2512。调度方优先分配 GPU，GPU 候选均未就绪并回收后才申请 CPU。已提交的任务留在原实例上查询和确认。GPU 镜像缺少 CUDA 时启动失败。
 
 支持中文文件转写、带时间戳的说话人标注，以及单人声纹注册、1:1 核验和 1:N 识别。`speaker_0` 之类的编号仅在一份录音内有效；启用声纹匹配后，另返回已注册的身份。说话人标注属于 diarization，不输出分离的重叠人声音轨。
 
@@ -28,7 +28,7 @@ ARM64 测试节点使用对应的 CPU 构建。
 
 ```bash
 docker buildx build --platform linux/arm64 --build-arg BUILD_PROFILE=cpu --target release \
-  --load -t funasr-eci:sensevoicesmall-cpu-arm64 .
+  --load -t funasr-eci:nano-cpu-arm64 .
 ```
 
 ### CPU Pod 配额
@@ -45,7 +45,7 @@ resources:
     memory: 12Gi
 ```
 
-内存充足时，16、32、64、128 核的目标分别是 4、8、16、32 路。每路加载独立模型，自动配置按每路 4 GiB 估算内存预算，受可见的 cgroup 内存上限和机器内存限制，至少保留一路。例如 8 核、6 GiB 时会开一路。用业务中最长的录音验证实际内存峰值。
+内存充足时，16、32、64、128 核的目标分别是 4、8、16、32 路。每路加载独立模型，自动配置按每路 8 GiB 估算内存预算，受可见的 cgroup 内存上限和机器内存限制，至少保留一路。例如 8 核、6 GiB 时会开一路。用业务中最长的录音验证实际内存峰值。
 
 `requests.cpu` 用于调度。没有可见的 CPU 配额时，服务使用进程可用核心数。调整 Pod 规格后，服务将在下次启动时重新检测，日志会显示推理路数和线程数。可用 `CPU_WORKERS` 或 `CPU_THREADS` 的整数值手动调整。指定线程数并保持自动路数时，服务按指定线程数计算每路所需的 CPU 预算。
 
@@ -66,7 +66,7 @@ python -m scripts.benchmark_cpu --workers 2 --threads 1 --file /data/sample.wav
 
 单份音频默认最多六小时（`21600` 秒），可通过 `MAX_AUDIO_SECONDS` 调低上限。单文件默认最多 1024 MiB，上传和解码临时文件在解码结束后清理。
 
-`GET /readyz` 在至少一路模型就绪后返回 `status`、`device` 和 `max_concurrency`。`max_concurrency` 是当前已加载的推理槽位总数，包含正在使用的槽位，随后台加载完成逐步增加。若后台加载失败，服务继续使用已就绪的槽位，并在日志记录失败。转写和声纹接口共享槽位，每个推理请求在接收上传正文前占用一个槽位，槽位忙时返回 `429` 和 `Retry-After: 2`。
+`GET /readyz` 在至少一路模型就绪后返回 `status`、`asr_model`（`Fun-ASR-Nano-2512`）、`device` 和 `max_concurrency`。`max_concurrency` 是当前已加载的推理槽位总数，包含正在使用的槽位，随后台加载完成逐步增加。若后台加载失败，服务继续使用已就绪的槽位，并在日志记录失败。转写和声纹接口共享槽位，每个推理请求在接收上传正文前占用一个槽位，槽位忙时返回 `429` 和 `Retry-After: 2`。
 
 `huahuo-server` 按业务任务 ID 持久化队列和原始音频引用，待 `/readyz` 返回 `200` 后按轮询到的实例容量投递。FunASR 接单后直接运行，遇到 `429` 时可由业务端退避重试。队列和在途任务清空且结果已确认后，再进入缩容倒计时。Prometheus 的 `funasr_startup_duration_seconds` 记录到第一路就绪的时间，`funasr_inference_capacity` 报告当前就绪路数。
 
@@ -114,7 +114,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/transcriptions \
 
 已知人数可增加 `-F speaker_count=2`。响应包含 `text`、`timestamps_ms`、`segments` 和 `speakers`。音频位置以毫秒计，`duration_seconds` 和 `processing_seconds` 以秒计。
 
-分段优先保留 SenseVoiceSmall 自带的标点，只在缺少标点的位置采用 CT-Transformer 的建议。确认同一说话人的分段切开了原文中的连续数字时，会合并这两段并保留字词时间戳。同一说话人停顿很短的连续短句也可能合并，相邻的独立数字保留原有分段。
+保留 Nano 的原生标点。每个语音区间内用 Nano 的 CTC 对齐结果恢复全局毫秒时间，再按 CAM++ 换人位置和句末标点分段。同一语音区间可以含多名说话人。时间戳按模型 token 计，可能包含标点，不能按字数索引。同一说话人停顿很短的连续短句可以合并，独立数字保留原有边界。
 
 数字沿用模型首次转写的结果，保留中文或阿拉伯数字的原有写法。服务不对数字单独复听或按上下文猜测数值。
 
@@ -171,9 +171,8 @@ curl --fail -X DELETE http://127.0.0.1:8000/v1/voiceprints/zhangsan \
 | --- | --- |
 | FunASR | [be264e9](https://github.com/modelscope/FunASR/commit/be264e9382b4fef735536f3d278ee14514098a1a)，包版本 1.4.25 |
 | PyTorch / torchaudio | 2.8.0 + CPU 或 CUDA 12.8 |
-| ASR | [SenseVoiceSmall](https://modelscope.cn/models/iic/SenseVoiceSmall)，`7bf452403abd7353a300cd760f7adae7701c92c1` |
+| ASR 与标点 | [Fun-ASR-Nano-2512](https://modelscope.cn/models/FunAudioLLM/Fun-ASR-Nano-2512)，`05201c46f1c38592b1567f857c0d56eab3d0d8ef`，含 CTC |
 | VAD | [FSMN-VAD](https://modelscope.cn/models/iic/speech_fsmn_vad_zh-cn-16k-common-pytorch)，v2.0.4 |
-| 标点 | [CT-Transformer 中英标点](https://modelscope.cn/models/iic/punc_ct-transformer_cn-en-common-vocab471067-large)，v2.0.4 |
 | 声纹 | [CAM++](https://modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common)，v2.0.2，192 维 |
 
 [model-lock.json](model-lock.json) 记录每个文件的大小和 SHA-256。[constraints.txt](constraints.txt) 固定共享 Python 依赖，[constraints-cu128.txt](constraints-cu128.txt) 固定 GPU 扩展依赖。构建时校验上游源码压缩包和模型，运行时再次校验本地模型并设置 `disable_update=True` 和 `trust_remote_code=False`。完整 Python 依赖记录保存在镜像的 `/opt/python-environment.txt`，上游来源记录位于 `/opt/funasr-upstream.json`。
@@ -195,21 +194,21 @@ sudo chown 10001:10001 /mnt/nas/funasr
 
 ## 发布到 ACR 并用于 ECI
 
-`SenseVoiceSmall CPU` 工作流在主分支推送时发布 AMD64 和 ARM64 CPU 镜像。手动触发可选择架构。部署时按节点架构从运行摘要获取 `FUNASR_IMAGE`。 [发布流程与手动构建](docs/ask.md#镜像发布) · [历史异步版](docs/release-acr-20261114.md) · [历史初版](docs/release-acr-20261112.md)
+`Fun-ASR-Nano images` 工作流在主分支推送时依次发布 AMD64 GPU、AMD64 CPU 和 ARM64 CPU 镜像。手动触发可选择架构。部署时按节点架构从运行摘要获取 `FUNASR_IMAGE`。 [发布流程与手动构建](docs/ask.md#镜像发布) · [历史异步版](docs/release-acr-20261114.md) · [历史初版](docs/release-acr-20261112.md)
 
-手动发布时，使用部署环境可通过 VPC 访问的同地域 ACR 仓库和新的标签。将下例中的 `funasr-eci:sensevoicesmall-cpu` 替换为待发布的本地镜像标签。
+手动发布时，使用部署环境可通过 VPC 访问的同地域 ACR 仓库和新的标签。将下例中的 `funasr-eci:nano-cpu` 替换为待发布的本地镜像标签。
 
 ```bash
 export ACR_REGISTRY=huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com
 export ACR_IMAGE="$ACR_REGISTRY/huahuo/huahuo-funasr:替换为发布标签"
 docker login "$ACR_REGISTRY"
-docker tag funasr-eci:sensevoicesmall-cpu "$ACR_IMAGE"
+docker tag funasr-eci:nano-cpu "$ACR_IMAGE"
 docker push "$ACR_IMAGE"
 ```
 
 部署时优先使用推送后得到的 `仓库@sha256:...` digest。ECI 需要拉取镜像所需的 ACR 访问能力，**语音服务本身无需公网**；NAS 同样需要 VPC 内可达。
 
-下方 ECI/ACK 示例面向 GPU 部署，填写 SenseVoiceSmall GPU 镜像的发布摘要。 [A10 ECS 部署](docs/ecs-a10-async.md)
+下方 ECI/ACK 示例面向 GPU 部署，填写 Fun-ASR-Nano GPU 镜像的发布摘要。 [A10 ECS 部署](docs/ecs-a10-async.md)
 
 直接创建 ECI 的请求生成器（不会创建云资源）：
 
@@ -254,7 +253,7 @@ python3 -m venv .venv-deploy
 | `CPU_WORKERS` | CPU 镜像为 `auto`，GPU 镜像为 `1` | 同时推理的路数。CPU 的 `auto` 根据核数和内存计算，正整数可覆盖自动路数 |
 | `METRICS_PORT` | 空 | 独立的 Prometheus 抓取端口，ASK 验证使用 `9464` |
 | `MODEL_CHECKPOINT_MMAP` | `0` | `0` 为常规加载，`1` 为实验模式，对兼容 ZIP 格式的 ASR 和标点权重启用内存映射 |
-| `BATCH_SIZE_S` | `120` | ASR 动态组批总音频秒数，显存不足时减小 |
+| `BATCH_SIZE_S` | `120` | Nano 每次识别一个 VAD 区间，单区间上限为该值与 30 秒的较小值 |
 | `MAX_SPEAKERS` | `15` | 自动聚类人数上限，显式 `speaker_count` 优先 |
 | `VOICEPRINT_THRESHOLD` | `0.5` | 默认原始余弦匹配阈值 |
 | `MAX_UPLOAD_MB` | `1024` | 每份上传音频的大小上限，单位 MiB |
@@ -285,9 +284,9 @@ docker run --rm --network none funasr-eci:test
 
 ```bash
 docker run --rm --platform linux/amd64 --network none \
-  --entrypoint python funasr-eci:sensevoicesmall-cpu scripts/offline_smoke.py
+  --entrypoint python funasr-eci:nano-cpu scripts/offline_smoke.py
 ```
 
-GPU 验收使用 `funasr-eci:sensevoicesmall-gpu` 并加上 `--gpus all`。验收脚本在 `/data` 下创建并清理独立临时声纹库。
+GPU 验收使用 `funasr-eci:nano-gpu` 并加上 `--gpus all`。验收脚本在 `/data` 下创建并清理独立临时声纹库。
 
 历史发布验收见 [初版验收记录](docs/validation.md) 和 [异步版验收记录](docs/validation-async.md)。

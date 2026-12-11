@@ -9,13 +9,13 @@ from app.model_files import verify_models
 def test_local_snapshot_integrity_and_missing_files(tmp_path):
     root = tmp_path / "models"
     lock = {"schema_version": 1, "models": {}}
-    for role in ("asr", "vad", "punc", "speaker"):
+    for role in ("asr", "vad", "speaker"):
         directory = root / role
         directory.mkdir(parents=True)
         content = role.encode()
         (directory / "model.pt").write_bytes(content)
         lock["models"][role] = {
-            "repo": "test/" + role, "revision": "v1", "files": [
+            "repo": "FunAudioLLM/Fun-ASR-Nano-2512" if role == "asr" else "test/" + role, "revision": "v1", "files": [
                 {"path": "model.pt", "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
             ],
         }

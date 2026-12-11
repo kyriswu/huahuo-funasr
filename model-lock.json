@@ -2,38 +2,73 @@
   "schema_version": 1,
   "models": {
     "asr": {
-      "repo": "iic/SenseVoiceSmall",
-      "revision": "7bf452403abd7353a300cd760f7adae7701c92c1",
+      "repo": "FunAudioLLM/Fun-ASR-Nano-2512",
+      "revision": "05201c46f1c38592b1567f857c0d56eab3d0d8ef",
       "files": [
         {
+          "path": "Qwen3-0.6B/config.json",
+          "size": 726,
+          "sha256": "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd"
+        },
+        {
+          "path": "Qwen3-0.6B/generation_config.json",
+          "size": 239,
+          "sha256": "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2"
+        },
+        {
+          "path": "Qwen3-0.6B/merges.txt",
+          "size": 1671853,
+          "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+        },
+        {
+          "path": "Qwen3-0.6B/tokenizer.json",
+          "size": 11422654,
+          "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+        },
+        {
+          "path": "Qwen3-0.6B/tokenizer_config.json",
+          "size": 9732,
+          "sha256": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101"
+        },
+        {
+          "path": "Qwen3-0.6B/vocab.json",
+          "size": 2776833,
+          "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+        },
+        {
           "path": "README.md",
-          "size": 12091,
-          "sha256": "1e9a3ad58f907aeb099a650a2f2565c64f9936820c8654016c3980b767a6407b"
+          "size": 15679,
+          "sha256": "f706904e1c1d10126f25ff4ff743e40d08655395ea6b24de727cb128a5b06ec9"
         },
         {
-          "path": "am.mvn",
-          "size": 11203,
-          "sha256": "29b3c740a2c0cfc6b308126d31d7f265fa2be74f3bb095cd2f143ea970896ae5"
-        },
-        {
-          "path": "chn_jpn_yue_eng_ko_spectok.bpe.model",
-          "size": 377341,
-          "sha256": "aa87f86064c3730d799ddf7af3c04659151102cba548bce325cf06ba4da4e6a8"
+          "path": "README_zh.md",
+          "size": 12241,
+          "sha256": "6fa8d3f79bfee9fa71fe759c02a3eb4134075bdf387abb536d76d315f76540c2"
         },
         {
           "path": "config.yaml",
-          "size": 1855,
-          "sha256": "f71e239ba36705564b5bf2d2ffd07eece07b8e3f2bbf6d2c99d8df856339ac19"
+          "size": 3140,
+          "sha256": "daed38ea6484f5650fb32cbd9069b9aa13880acaf2bcb1f0bf4be2712837917c"
         },
         {
           "path": "configuration.json",
-          "size": 396,
-          "sha256": "02810a7f8e9e8aee10370a265f7e799728ce25b4c00cdbf4602b303ee395a38e"
+          "size": 398,
+          "sha256": "b64a3a55d35bcbe2cf4d31f2d3ef25a423d3ba2ebff203298c27fa055f3c7612"
         },
         {
           "path": "example/en.mp3",
           "size": 57441,
           "sha256": "f10378336a4e584f3f63799e62f99d5add3c2a401b51d3abe7d3a3a82f255ada"
+        },
+        {
+          "path": "example/ja.mp3",
+          "size": 57837,
+          "sha256": "496dbc43b289e1d0d0cb916df9737450bca56acd8aaca046a7a2472363b1be53"
+        },
+        {
+          "path": "example/yue.mp3",
+          "size": 31246,
+          "sha256": "5098eebc13530a66e4eac1f30d3246e65c9cfc4e096665f9d395aca8eff0d181"
         },
         {
           "path": "example/zh.mp3",
@@ -42,13 +77,13 @@
         },
         {
           "path": "model.pt",
-          "size": 936291369,
-          "sha256": "833ca2dcfdf8ec91bd4f31cfac36d6124e0c459074d5e909aec9cabe6204a3ea"
+          "size": 2127426538,
+          "sha256": "81fec8616083c69377f3ceef36aba3655660ee0ca69a5d4a1e9810cd340ca499"
         },
         {
-          "path": "tokens.json",
-          "size": 352064,
-          "sha256": "a2594fc1474e78973149cba8cd1f603ebed8c39c7decb470631f66e70ce58e97"
+          "path": "multilingual.tiktoken",
+          "size": 907395,
+          "sha256": "747979631e813193436aabcff7c1c235d37de8097b71c563ec8b63b7a515c718"
         }
       ]
     },
@@ -90,57 +125,6 @@
           "path": "model.pt",
           "size": 1721366,
           "sha256": "b3be75be477f0780277f3bae0fe489f48718f585f3a6e45d7dd1fbb1a4255fc5"
-        }
-      ]
-    },
-    "punc": {
-      "repo": "iic/punc_ct-transformer_cn-en-common-vocab471067-large",
-      "revision": "v2.0.4",
-      "files": [
-        {
-          "path": "README.md",
-          "size": 10819,
-          "sha256": "13c6d7b83c18a5294fdee6fe7b426e024286682b4df8e02a797a6c13aabd3ad8"
-        },
-        {
-          "path": "config.yaml",
-          "size": 812,
-          "sha256": "c5ffb25cd063ed366cb26283908dca05a08ecfef8e90bef1d498ef9ffacd7552"
-        },
-        {
-          "path": "configuration.json",
-          "size": 450,
-          "sha256": "7043245e6264cea789404e498a6f55a330a18585a4690d35dfe71741e6982237"
-        },
-        {
-          "path": "example/punc_example.txt",
-          "size": 863,
-          "sha256": "1905542a6e78e344504a3b56cbc772eb391a20eb7eac71830f837852b558dd0c"
-        },
-        {
-          "path": "fig/struct.png",
-          "size": 154534,
-          "sha256": "90e5bdca14b00d4bbcafcbb1e9e2ca0e3905afb2b3b3129e5fd85d49b059812c"
-        },
-        {
-          "path": "jieba.c.dict",
-          "size": 41536866,
-          "sha256": "eb0a68f8bfa65e6956d59e8f9652b49f5c91952273e24737bc9a8c5e23055221"
-        },
-        {
-          "path": "jieba_usr_dict",
-          "size": 11280857,
-          "sha256": "059aa2af152734d5fd011a4d69cbab171f62347074db0db5157c17b5649010f5"
-        },
-        {
-          "path": "model.pt",
-          "size": 1125507622,
-          "sha256": "7176cae922a872e130e6b88aef9a1153581711baf79c9124c7c95be383cd6f81"
-        },
-        {
-          "path": "tokens.json",
-          "size": 8280697,
-          "sha256": "89951fe0669380ed33298ee048c4a2b0ebcaaf6ee8f332d85c281c41d0f38392"
         }
       ]
     },

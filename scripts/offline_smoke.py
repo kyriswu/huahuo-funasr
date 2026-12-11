@@ -27,9 +27,10 @@ import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import wave
+from itertools import groupby
 
 
-def join_wavs(parts: list[bytes]) -> bytes:
+def join_wavs(parts: list[bytes], gap_ms: int = 500) -> bytes:
     output = io.BytesIO()
     with wave.open(output, "wb") as target:
         target.setnchannels(1)
@@ -39,7 +40,7 @@ def join_wavs(parts: list[bytes]) -> bytes:
             with wave.open(io.BytesIO(content), "rb") as source:
                 assert (source.getnchannels(), source.getsampwidth(), source.getframerate()) == (1, 2, 16000)
                 target.writeframes(source.readframes(source.getnframes()))
-            target.writeframes(b"\0" * 16000)  # Half a second between utterances.
+            target.writeframes(b"\0" * (32 * gap_ms))
     return output.getvalue()
 
 
@@ -62,7 +63,8 @@ def assert_timed_transcript(transcript: dict) -> None:
         "".join(segment["text"].split()) for segment in segments
     )
     last_end = 0
-    limit = transcript["duration_seconds"] * 1000 + 100
+    limit = round(transcript["duration_seconds"] * 1000)
+    assert transcript["timestamps_ms"] == [t for row in segments for t in row["timestamps_ms"]]
     for segment in segments:
         text = segment["text"].strip()
         assert any(not c.isspace() and not unicodedata.category(c).startswith("P") for c in text), segment
@@ -187,6 +189,7 @@ def main():
                 try:
                     ready = request("/readyz")
                     assert ready["device"] == report["device"], ready
+                    assert ready["asr_model"] == "Fun-ASR-Nano-2512", ready
                     assert isinstance(ready["max_concurrency"], int) and ready["max_concurrency"] >= 1, ready
                     report["max_concurrency"] = ready["max_concurrency"]
                     return child
@@ -229,6 +232,14 @@ def main():
             assert_timed_transcript(transcript)
             assert len(transcript["speakers"]) == 2, transcript
             assert {speaker["voiceprint"]["speaker_id"] for speaker in transcript["speakers"]} == {"alice", "bob"}, transcript
+            fast = join_wavs([first, other_person, other_text_same_person, other_person], gap_ms=50)
+            rapid = request("/v1/transcriptions", {"file": fast}, {"speaker_count": 2, "identify_speakers": "true"})
+            for sample in (transcript, rapid):
+                assert_timed_transcript(sample)
+                ids = {s["speaker_id"]: s["voiceprint"]["speaker_id"] for s in sample["speakers"]}
+                turns = [ids[key] for key, _ in groupby(row["speaker_id"] for row in sample["segments"])]
+                assert turns == ["alice", "bob", "alice", "bob"], sample
+            report["checks"].append("speaker_order_at_500ms_and_50ms_gaps")
             report["transcription"] = transcript
             report["checks"].extend(["asr_with_timestamps", "two_speaker_diarization_known_count", "transcription_identity_mapping"])
             automatic = request("/v1/transcriptions", {"file": reference})

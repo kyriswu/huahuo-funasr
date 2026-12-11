@@ -1,4 +1,4 @@
-name: SenseVoiceSmall CPU
+name: Fun-ASR-Nano images
 
 on:
   pull_request:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       architecture:
-        description: CPU image architecture
+        description: Target architecture (AMD64 builds GPU and CPU, ARM64 builds CPU)
         type: choice
         options: [all, amd64, arm64]
         default: all
@@ -52,7 +52,7 @@ jobs:
           docker buildx build --check --platform linux/amd64 --target release --build-arg BUILD_PROFILE=gpu .
 
   publish:
-    name: Publish SenseVoiceSmall CPU (${{ matrix.arch }}) on Node01
+    name: Publish Nano ${{ matrix.profile }} (${{ matrix.arch }}) on Node01
     needs: validate
     if: >-
       github.repository == 'kyriswu/huahuo-funasr' &&
@@ -63,14 +63,14 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        arch: ${{ fromJSON(inputs.architecture == 'amd64' && '["amd64"]' || inputs.architecture == 'arm64' && '["arm64"]' || '["amd64","arm64"]') }}
+        include: ${{ fromJSON(inputs.architecture == 'arm64' && '[{"profile":"cpu","arch":"arm64"}]' || inputs.architecture == 'amd64' && '[{"profile":"gpu","arch":"amd64"},{"profile":"cpu","arch":"amd64"}]' || '[{"profile":"gpu","arch":"amd64"},{"profile":"cpu","arch":"amd64"},{"profile":"cpu","arch":"arm64"}]') }}
     permissions:
       contents: read
       id-token: write
     env:
       FUNASR_NODE01_INSTANCE_ID: i-2zeaydxol26pp3dxg1ak
       FUNASR_NODE01_PUBLISH_COMMAND_ID: c-bj0742lf7bciz28
-      FUNASR_BUILD_PROFILE: cpu
+      FUNASR_BUILD_PROFILE: ${{ matrix.profile }}
       FUNASR_BUILD_ARCH: ${{ matrix.arch }}
       ACR_REPOSITORY: huahuo/huahuo-funasr
     steps:
@@ -87,7 +87,7 @@ jobs:
           role-to-assume: ${{ env.OIDC_ROLE_ARN }}
           audience: sts.aliyuncs.com
           role-session-expiration: 5400
-          role-session-name: gha-funasr-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.FUNASR_BUILD_ARCH }}
+          role-session-name: gha-funasr-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.profile }}-${{ matrix.arch }}
       - name: Invoke the fixed FunASR publish command
         id: node01
         run: bash .github/scripts/invoke-acr-publish.sh
@@ -95,5 +95,5 @@ jobs:
         env:
           FUNASR_IMAGE: ${{ steps.node01.outputs.FUNASR_IMAGE }}
         run: |
-          printf '::notice::Published SenseVoiceSmall %s linux/%s %s\n' "$FUNASR_BUILD_PROFILE" "$FUNASR_BUILD_ARCH" "$FUNASR_IMAGE"
-          printf '### SenseVoiceSmall %s linux/%s\n\n`%s`\n' "$FUNASR_BUILD_PROFILE" "$FUNASR_BUILD_ARCH" "$FUNASR_IMAGE" >> "$GITHUB_STEP_SUMMARY"
+          printf '::notice::Published Fun-ASR-Nano %s linux/%s %s\n' "$FUNASR_BUILD_PROFILE" "$FUNASR_BUILD_ARCH" "$FUNASR_IMAGE"
+          printf '### Fun-ASR-Nano %s linux/%s\n\n`%s`\n' "$FUNASR_BUILD_PROFILE" "$FUNASR_BUILD_ARCH" "$FUNASR_IMAGE" >> "$GITHUB_STEP_SUMMARY"

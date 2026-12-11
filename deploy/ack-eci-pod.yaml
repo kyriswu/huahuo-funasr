@@ -20,7 +20,7 @@ spec:
     - name: acr-pull-secret
   containers:
     - name: funasr
-      image: registry.example.invalid/huahuo-funasr:sensevoicesmall-gpu
+      image: registry.example.invalid/huahuo-funasr:nano-gpu
       imagePullPolicy: IfNotPresent
       ports:
         - name: http

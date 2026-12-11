@@ -42,36 +42,38 @@ class SpeechEngine:
             self.pipeline = AutoModel(
                 model=str(settings.model_root / "asr"),
                 vad_model=str(settings.model_root / "vad"),
-                punc_model=str(settings.model_root / "punc"),
                 spk_model=str(settings.model_root / "speaker"),
-                vad_kwargs={"max_single_segment_time": 30000},
+                vad_kwargs={"max_single_segment_time": min(30, settings.batch_size_s) * 1000},
                 device=settings.device, ncpu=settings.cpu_threads,
                 max_num_spks=settings.max_speakers,
-                spk_mode="punc_segment", disable_update=True,
+                disable_update=True,
                 trust_remote_code=False, disable_pbar=True, disable_log=True,
             )
-        for name in ("kwargs", "vad_kwargs", "punc_kwargs", "spk_kwargs"):
+        if any(getattr(self.pipeline.model, name, None) is None for name in ("ctc", "ctc_decoder", "ctc_tokenizer")):
+            raise RuntimeError("Nano CTC timing components are required")
+        for name in ("kwargs", "vad_kwargs", "spk_kwargs"):
             actual = getattr(self.pipeline, name)["device"]
             if settings.device.startswith("cuda") and not actual.startswith("cuda"):
                 raise RuntimeError(f"{name} unexpectedly loaded on {actual}")
         logger.info("Configured %d CPU inference threads for %s", settings.cpu_threads, settings.device)
-        logger.info("ASR, VAD, punctuation and speaker models loaded from verified local files")
+        logger.info("Nano, VAD and speaker models loaded from verified local files")
+
+    def _speech_intervals(self, clip: AudioClip):
+        vad = self.pipeline.inference(
+            clip.samples, model=self.pipeline.vad_model,
+            kwargs=copy.deepcopy(self.pipeline.vad_kwargs),
+            fs=SAMPLE_RATE, is_final=True,
+        )
+        limit = round(clip.duration_seconds * 1000)
+        for left, right in vad[0].get("value", []) if vad else []:
+            start, end = max(0, int(left)), min(limit, int(right))
+            if start < end:
+                yield start, end, clip.samples[start * SAMPLE_RATE // 1000:end * SAMPLE_RATE // 1000]
 
     def embedding(self, clip: AudioClip) -> tuple[np.ndarray, float]:
         """Remove silence and average short CAM++ windows from single-speaker audio."""
         with self.torch.inference_mode():
-            vad = self.pipeline.inference(
-                clip.samples, model=self.pipeline.vad_model,
-                kwargs=copy.deepcopy(self.pipeline.vad_kwargs),
-                fs=SAMPLE_RATE, is_final=True,
-            )
-            intervals = vad[0].get("value", []) if vad else []
-            parts = []
-            for start, end in intervals:
-                left = max(0, int(start * SAMPLE_RATE / 1000))
-                right = min(clip.samples.size, int(end * SAMPLE_RATE / 1000))
-                if right > left:
-                    parts.append(clip.samples[left:right])
+            parts = [samples for _, _, samples in self._speech_intervals(clip)]
             speech_seconds = sum(part.size for part in parts) / SAMPLE_RATE
             if speech_seconds < self.settings.min_voice_seconds:
                 raise AudioError(f"Need at least {self.settings.min_voice_seconds:g} seconds of detected speech from one speaker")
@@ -92,22 +94,47 @@ class SpeechEngine:
                 weights.append(samples.size)
             return normalize(np.average(vectors, axis=0, weights=weights)), speech_seconds
 
+    def _infer(self, clip, speaker_count, return_centers):
+        # AutoModel.generate merges Nano's relative CTC times across VAD cuts
+        # and collapses speaker changes inside a cut. Keep both timelines here.
+        from funasr.models.campplus.utils import postprocess, sv_chunk
+
+        pipe = self.pipeline
+        chunks, window_times, embeddings = [], [], []
+        for start, end, samples in self._speech_intervals(clip):
+            results = pipe.inference(
+                self.torch.from_numpy(samples), model=pipe.model, kwargs=dict(pipe.kwargs),
+                fs=SAMPLE_RATE, batch_size=1, language="zh", itn=True,
+                output_timestamp=True, llm_kwargs={"do_sample": False},
+            )
+            if len(results) != 1:
+                raise RuntimeError("Expected one Nano result per speech interval")
+            raw = results[0]
+            chunks.append((start, end, {"text": raw["text"], "timestamps": raw.get("timestamps")}))
+            windows = sv_chunk([[start / 1000, end / 1000, samples]])
+            items = pipe.inference(
+                [window[2] for window in windows], model=pipe.spk_model,
+                kwargs=dict(pipe.spk_kwargs), fs=SAMPLE_RATE,
+            )
+            window_times.extend(w[:2] for w in windows)
+            embeddings.extend(item["spk_embedding"].detach().cpu() for item in items)
+
+        if not window_times:
+            return chunks, [], None
+        vectors = self.torch.cat(embeddings, dim=0)
+        if len(vectors) != len(window_times):
+            raise RuntimeError("Missing CAM++ embeddings")
+        labels = pipe.cb_model(vectors, oracle_num=speaker_count)
+        output = postprocess(window_times, None, labels, vectors.numpy(), return_spk_center=return_centers)
+        turns, centers = output if return_centers else (output, None)
+        return chunks, turns, centers
+
     def transcribe(self, clip: AudioClip, speaker_count: int | None, records: list[dict] | None, threshold: float) -> dict:
         started = time.perf_counter()
-        # Supply all request-specific options on every call; never reuse an earlier speaker count.
         with self.torch.inference_mode():
-            results = self.pipeline.generate(
-                input=clip.samples, fs=SAMPLE_RATE,
-                batch_size_s=self.settings.batch_size_s,
-                preset_spk_num=speaker_count,
-                return_spk_res=True, return_spk_center=records is not None,
-                sentence_timestamp=True, output_timestamp=True, language="zh", use_itn=True,
-                return_raw_text=True,
-            )
-        raw = results[0] if results else {}
-        centers = raw.get("spk_embedding_center")
-        text, parts = transcript_parts(raw)
-        speaker_ids = sorted({int(part.speaker) for part in parts if part.speaker is not None})
+            chunks, turns, centers = self._infer(clip, speaker_count, records is not None)
+        text, parts = transcript_parts(chunks, turns, self.pipeline.model.ctc_tokenizer)
+        speaker_ids = sorted({part.speaker for part in parts})
         speakers = []
         for index in speaker_ids:
             speaker = {"speaker_id": f"speaker_{index}"}
@@ -119,7 +146,7 @@ class SpeechEngine:
         segments = [{
             "start_ms": int(part.start), "end_ms": int(part.end),
             "text": part.text,
-            "speaker_id": f"speaker_{int(part.speaker)}" if part.speaker is not None else None,
+            "speaker_id": f"speaker_{part.speaker}",
             "timestamps_ms": [[int(a), int(b)] for a, b in part.stamps],
         } for part in parts]
         elapsed = time.perf_counter() - started
@@ -127,6 +154,6 @@ class SpeechEngine:
             "text": text, "language": "zh",
             "duration_seconds": round(clip.duration_seconds, 3),
             "processing_seconds": round(elapsed, 3),
-            "timestamps_ms": [[int(a), int(b)] for a, b in raw.get("timestamp", [])],
+            "timestamps_ms": [stamp for part in parts for stamp in part.stamps],
             "segments": segments, "speakers": speakers,
         }

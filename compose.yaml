@@ -1,6 +1,6 @@
 services:
   funasr:
-    image: funasr-eci:sensevoicesmall-cpu
+    image: funasr-eci:nano-cpu
     platform: linux/amd64
     build:
       context: .

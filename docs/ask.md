@@ -2,28 +2,30 @@
 
 ## 镜像发布
 
-`SenseVoiceSmall CPU` 工作流在主分支推送时依次发布 Linux AMD64 和 ARM64 CPU 镜像。手动触发可选择单一架构。工作流复用 `huahuo-monitor` 的 `github-actions` Provider 和 `github-actions-release` 角色，并调用 Node01 的固定云助手命令，将镜像推送到 `huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com`。 [GitHub Actions 工作流](../.github/workflows/publish-acr.yml)
+花火 Server 的 ACS 调度使用同一提交产生的两个 AMD64 镜像摘要。将 GPU 发布结果写入 `FUNASR_COMPUTE_IMAGE`，CPU 发布结果写入 `FUNASR_COMPUTE_CPU_IMAGE`。两者的 `/readyz` 都应返回 `asr_model=Fun-ASR-Nano-2512`、各自的设备和至少一个可用槽位。未准备好两个摘要时不要切换 Worker。
+
+`Fun-ASR-Nano images` 工作流在主分支推送时依次发布 Linux AMD64 GPU、AMD64 CPU 和 ARM64 CPU 镜像。手动触发可选择单一架构。工作流复用 `huahuo-monitor` 的 `github-actions` Provider 和 `github-actions-release` 角色，并调用 Node01 的固定云助手命令，将镜像推送到 `huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com`。 [GitHub Actions 工作流](../.github/workflows/publish-acr.yml)
 
 - 共享角色需信任 `repo:kyriswu@5120703/huahuo-funasr@1460054211:ref:refs/heads/main`，并允许调用 FunASR 的固定命令及查询其结果。
-- 发布脚本和云助手命令入口安装在 Node01 的 `/opt/huahuo-funasr-publish/`。启用 AMD64 发布前同步两份脚本，先更新发布脚本，再更新命令入口。固定命令 `c-bj0742lf7bciz28` 从 `funasr-source-sha`、`funasr-build-profile` 和 `funasr-build-arch` 读取提交与构建配置，并使用实例角色临时凭证推送到 `huahuo/huahuo-funasr`。 [发布脚本](../deploy/publish-acr-from-node01.sh) · [固定命令入口](../deploy/node01-publish-command.sh)
+- 发布脚本和云助手命令入口安装在 Node01 的 `/opt/huahuo-funasr-publish/`。首次发布 Nano 前同步支持 GPU 和 CPU 的两份脚本，先更新发布脚本，再更新命令入口。固定命令 `c-bj0742lf7bciz28` 从 `funasr-source-sha`、`funasr-build-profile` 和 `funasr-build-arch` 读取提交与构建配置，并使用实例角色临时凭证推送到 `huahuo/huahuo-funasr`。 [发布脚本](../deploy/publish-acr-from-node01.sh) · [固定命令入口](../deploy/node01-publish-command.sh)
 - Node01 根据目标架构核对 ACR manifest。GitHub Actions 在运行摘要中记录各架构的 `FUNASR_IMAGE` 固定摘要。CPU 和 GPU 镜像使用同一模型锁，构建会核验权重及 PyTorch、TorchAudio wheel 的 SHA-256。
 
 | 构建配置 | 本地镜像标签 | 默认设备 | PyTorch 运行时 |
 | --- | --- | --- | --- |
-| `cpu` | `sensevoicesmall-cpu` | `cpu` | CPU |
-| `gpu` | `sensevoicesmall-gpu` | `cuda:0` | CUDA 12.8 |
+| `cpu` | `nano-cpu` | `cpu` | CPU |
+| `gpu` | `nano-gpu` | `cuda:0` | CUDA 12.8 |
 
 在对应架构的机器上可手动构建下列镜像。GPU 镜像使用 Linux amd64 构建环境。
 
 ```bash
-docker buildx build --platform linux/amd64 --build-arg BUILD_PROFILE=cpu --target release --load -t funasr-eci:sensevoicesmall-cpu-amd64 .
-docker buildx build --platform linux/arm64 --build-arg BUILD_PROFILE=cpu --target release --load -t funasr-eci:sensevoicesmall-cpu-arm64 .
-docker buildx build --platform linux/amd64 --build-arg BUILD_PROFILE=gpu --target release --load -t funasr-eci:sensevoicesmall-gpu .
+docker buildx build --platform linux/amd64 --build-arg BUILD_PROFILE=cpu --target release --load -t funasr-eci:nano-cpu-amd64 .
+docker buildx build --platform linux/arm64 --build-arg BUILD_PROFILE=cpu --target release --load -t funasr-eci:nano-cpu-arm64 .
+docker buildx build --platform linux/amd64 --build-arg BUILD_PROFILE=gpu --target release --load -t funasr-eci:nano-gpu .
 ```
 
 ## 内网服务申请 ACS NVIDIA GPU
 
-ACS 整卡使用 SenseVoiceSmall GPU 镜像的发布摘要。按卡型选择与 CUDA 12.8 兼容的驱动，首次接入后按下文验证显存峰值和真实转写。 [NVIDIA CUDA 架构矩阵](https://docs.nvidia.com/datacenter/tesla/drivers/latest/cuda-toolkit-driver-and-architecture-matrix.html)
+ACS 整卡使用 Fun-ASR-Nano GPU 镜像的发布摘要。按卡型选择与 CUDA 12.8 兼容的驱动，首次接入后按下文验证显存峰值和真实转写。 [NVIDIA CUDA 架构矩阵](https://docs.nvidia.com/datacenter/tesla/drivers/latest/cuda-toolkit-driver-and-architecture-matrix.html)
 
 | `alibabacloud.com/gpu-model-series` | 架构 | `alibabacloud.com/gpu-driver-version` | 阿里云公开列出的北京可用区 |
 | --- | --- | --- | --- |
@@ -50,13 +52,13 @@ python -c 'import torch; print(torch.cuda.get_device_name(0), torch.cuda.get_dev
 
 ## ECI GPU 验证
 
-[验证清单](../deploy/ask-smoke.yaml)为初始副本数为 0 的单副本 Deployment，通过 ECI 请求 T4 16 GB 和 Tesla 570 驱动。将 `FUNASR_IMAGE` 设置为验证集群可拉取的 SenseVoiceSmall GPU 镜像摘要。 [ASK ECI GPU 规格](https://help.aliyun.com/zh/ack/serverless-kubernetes/user-guide/create-an-eci-pod)
+[验证清单](../deploy/ask-smoke.yaml)为初始副本数为 0 的单副本 Deployment，通过 ECI 请求 T4 16 GB 和 Tesla 570 驱动。将 `FUNASR_IMAGE` 设置为验证集群可拉取的 Fun-ASR-Nano GPU 镜像摘要。 [ASK ECI GPU 规格](https://help.aliyun.com/zh/ack/serverless-kubernetes/user-guide/create-an-eci-pod)
 
 选择已有的 ASK 验证命名空间和镜像访问权限。复用该命名空间的镜像拉取配置，必要时在 Pod 模板中引用已有的 `imagePullSecrets`。清单从同命名空间的 `huahuo-funasr-ask-smoke` Secret 的 `token` 键读取测试 API token。声纹和临时音频文件只写入该验证 Pod。
 
 ```bash
 export ASK_NAMESPACE=ns-applications
-export FUNASR_IMAGE=registry.example.invalid/huahuo-funasr:sensevoicesmall-gpu
+export FUNASR_IMAGE=registry.example.invalid/huahuo-funasr:nano-gpu
 
 kubectl config current-context
 kubectl -n "$ASK_NAMESPACE" apply -f deploy/ask-smoke.yaml

@@ -11,7 +11,7 @@ DEFAULT_MAX_UPLOAD_MB = 1024
 DEFAULT_CPU_THREADS = 4
 DEFAULT_MAX_PENDING_TASKS = 16
 # Each CPU worker loads its own models. Leave room for initialization and inference.
-AUTO_WORKER_MEMORY_BYTES = 4 * 2**30
+AUTO_WORKER_MEMORY_BYTES = 8 * 2**30
 
 
 @dataclass(frozen=True)

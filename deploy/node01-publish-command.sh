@@ -41,9 +41,10 @@ selection=$(jq -er --arg invoke "$invoke_id" --arg command "$command_id" --arg n
   | select(.InvokeId == $invoke and .CommandId == $command and .RepeatMode == "Once")
   | select([.InvokeInstances.InvokeInstance[].InstanceId] == [$node])
   | (tag("funasr-source-sha") | select(test("^[0-9a-f]{40}$"))) as $sha
-  | (tag("funasr-build-profile") | select(. == "cpu")) as $profile
+  | (tag("funasr-build-profile") | select(. == "cpu" or . == "gpu")) as $profile
   | (tags("funasr-build-arch") | if length == 0 then "arm64" else select(length == 1) | first end
       | select(. == "amd64" or . == "arm64")) as $arch
+  | select($profile == "cpu" or $arch == "amd64")
   | [$sha, $profile, $arch] | @tsv
 ' <<< "$invocation")
 IFS=$'\t' read -r sha profile arch <<< "$selection"

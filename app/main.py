@@ -212,7 +212,7 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
                 server.server_close()
 
     application = FastAPI(
-        title="FunASR SenseVoiceSmall 离线语音服务", version="2.0.0", lifespan=lifespan,
+        title="Fun-ASR-Nano 离线语音服务", version="2.1.0", lifespan=lifespan,
         description="离线转写、说话人时间段标注、声纹注册与比对。所有时间戳单位为毫秒；相似度为余弦分数。",
     )
     application.state.ready_engines = 0
@@ -315,7 +315,7 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
         if not count:
             raise HTTPException(503, "Models are not ready")
         response.headers["Cache-Control"] = "no-store"
-        return {"status": "ready", "device": settings.device, "max_concurrency": count}
+        return {"status": "ready", "asr_model": "Fun-ASR-Nano-2512", "device": settings.device, "max_concurrency": count}
 
     @inference.post("/v1/transcriptions", dependencies=[Depends(check_token)], summary="同步转写",
                     description="直接返回结果。传入 callback_url 时，返回 202 和任务 ID 并异步发送签名事件。",

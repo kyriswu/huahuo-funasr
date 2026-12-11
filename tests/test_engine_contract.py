@@ -13,30 +13,28 @@ from app.settings import Settings
 
 def test_sdk_request_options_reset_and_center_label_alignment(vector):
     calls = []
-    result = {
-        "text": "<|zh|><|NEUTRAL|>你好", "timestamp": [[10, 100], [100, 200]],
-        "sentence_info": [{"text": "<|Speech|>你好", "start": 10, "end": 200, "spk": 1}],
-        "spk_embedding_center": np.stack([np.roll(vector, 1), vector]),
-    }
+    raw = {"text": "你好。", "timestamps": [
+        {"token": token, "start_time": a, "end_time": b}
+        for token, a, b in [("你", .01, .1), ("好", .1, .2), ("。", .2, .24)]
+    ]}
 
-    def generate(**kwargs):
-        calls.append(kwargs)
-        return [result]
+    def infer(clip, speaker_count, return_centers):
+        calls.append((speaker_count, return_centers))
+        return [(0, 1000, raw)], [[0, 1, 1]], np.stack([np.roll(vector, 1), vector])
 
     engine = SpeechEngine.__new__(SpeechEngine)
     engine.settings = Settings()
     engine.torch = SimpleNamespace(inference_mode=nullcontext)
-    engine.pipeline = SimpleNamespace(generate=generate)
+    engine.pipeline = SimpleNamespace(model=SimpleNamespace(ctc_tokenizer=None))
+    engine._infer = infer
     clip = AudioClip(np.zeros(16000, dtype=np.float32))
     record = {"speaker_id": "alice", "name": "Alice", "embedding": vector}
     first = engine.transcribe(clip, 2, [record], 0.5)
     engine.transcribe(clip, None, None, 0.5)
-    assert calls[0]["preset_spk_num"] == 2 and calls[1]["preset_spk_num"] is None
-    assert calls[0]["return_spk_center"] and not calls[1]["return_spk_center"]
-    assert all(call["output_timestamp"] and call["language"] == "zh" for call in calls)
-    assert first["text"] == "你好"
-    assert first["timestamps_ms"] == [[10, 100], [100, 200]]
-    assert first["segments"][0]["text"] == "你好"
+    assert calls == [(2, True), (None, False)]
+    assert first["text"] == "你好。"
+    assert first["timestamps_ms"] == [[10, 100], [100, 200], [200, 240]]
+    assert first["segments"][0]["text"] == "你好。"
     assert first["speakers"][0]["voiceprint"]["speaker_id"] == "alice"
     assert first["segments"][0]["speaker_id"] == "speaker_1"
     assert first["segments"][0]["start_ms"] == 10
@@ -63,8 +61,10 @@ def startup_models(monkeypatch, tmp_path):
 
     class AutoModel:
         def __init__(self, **kwargs):
+            assert "punc_model" not in kwargs
+            self.model = SimpleNamespace(ctc=True, ctc_tokenizer=True, ctc_decoder=True)
             for name, field in (("kwargs", "model"), ("vad_kwargs", "vad_model"),
-                                ("punc_kwargs", "punc_model"), ("spk_kwargs", "spk_model")):
+                                ("spk_kwargs", "spk_model")):
                 setattr(self, name, self.build_model(model=kwargs[field], device=kwargs["device"])[1])
 
         @staticmethod
@@ -78,11 +78,11 @@ def startup_models(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "funasr", SimpleNamespace(AutoModel=AutoModel))
     monkeypatch.setitem(sys.modules, "funasr.train_utils.load_pretrained_model", loader)
     monkeypatch.setattr("app.engine.verify_models", lambda *_: ({}, "test-model"))
-    for role in ("asr", "vad", "punc", "speaker"):
+    for role in ("asr", "vad", "speaker"):
         root = tmp_path / role
         root.mkdir()
         checkpoint = "campplus_cn_common.bin" if role == "speaker" else "model.pt"
-        contents = b"legacy" if role == "punc" else b"PK\x03\x04"
+        contents = b"PK\x03\x04"
         (root / checkpoint).write_bytes(contents)
     return torch, loader, calls
 
@@ -105,20 +105,20 @@ def test_startup_reuses_verified_models_but_loads_independent_pipelines(tmp_path
     assert first.lock is second.lock is model_lock
     assert first.model_id == second.model_id == "test-model"
     assert first.pipeline is not second.pipeline
-    assert [role for role, _, _ in load_calls] == ["asr", "vad", "punc", "speaker"] * 2
+    assert [role for role, _, _ in load_calls] == ["asr", "vad", "speaker"] * 2
 
 
-@pytest.mark.parametrize(("mmap", "punc_zip"), [(False, True), (True, True), (True, False)])
-def test_startup_only_maps_eligible_weights_when_enabled(tmp_path, startup_models, mmap, punc_zip):
+@pytest.mark.parametrize(("mmap", "asr_zip"), [(False, True), (True, True), (True, False)])
+def test_startup_only_maps_eligible_weights_when_enabled(tmp_path, startup_models, mmap, asr_zip):
     torch, loader, calls = startup_models
-    if punc_zip:
-        (tmp_path / "punc" / "model.pt").write_bytes(b"PK\x03\x04")
+    if not asr_zip:
+        (tmp_path / "asr" / "model.pt").write_bytes(b"legacy")
     SpeechEngine(Settings(model_root=tmp_path, device="cpu", model_checkpoint_mmap=mmap))
     for role, options, hooked in calls:
         assert hooked == mmap
-        mapped = mmap and (role == "asr" or (role == "punc" and punc_zip))
+        mapped = mmap and role == "asr" and asr_zip
         assert options == ({"map_location": "cpu", "mmap": True} if mapped else {"map_location": "cpu"})
-    assert len(calls) == 4
+    assert len(calls) == 3
     assert loader.torch is torch
 
 
@@ -129,3 +129,64 @@ def test_startup_restores_checkpoint_loader_after_failure(tmp_path, startup_mode
         SpeechEngine(Settings(model_root=tmp_path, device="cpu", model_checkpoint_mmap=True))
     assert calls == [("asr", {"map_location": "cpu", "mmap": True}, True)]
     assert loader.torch is torch
+
+
+def test_missing_ctc_fails_before_readiness(monkeypatch, tmp_path, startup_models):
+    auto = sys.modules["funasr"].AutoModel
+
+    def without_ctc(**kwargs):
+        pipeline = auto(**kwargs)
+        pipeline.model.ctc_decoder = None
+        return pipeline
+
+    monkeypatch.setattr(sys.modules["funasr"], "AutoModel", without_ctc)
+    with pytest.raises(RuntimeError, match="CTC"):
+        SpeechEngine(Settings(model_root=tmp_path, device="cpu"))
+
+
+def test_engine_offsets_each_vad_and_clusters_all_windows_once(monkeypatch):
+    clip = AudioClip(np.zeros(16000 * 3, dtype=np.float32))
+    pipe = SimpleNamespace(model=SimpleNamespace(ctc_tokenizer=None), vad_model=object(), spk_model=object(),
+                           kwargs={}, vad_kwargs={}, spk_kwargs={})
+    calls = []
+
+    def inference(samples, *, model, kwargs, **options):
+        assert options["fs"] == 16000
+        if model is pipe.vad_model:
+            return [{"value": [[300, 900], [1200, 2000]]}]
+        if model is pipe.model:
+            assert options["batch_size"] == 1 and options["output_timestamp"]
+            assert options["language"] == "zh" and options["itn"]
+            calls.append(len(samples))
+            return [{"text": "好。", "timestamps": [
+                {"token": "好", "start_time": .06, "end_time": .36},
+                {"token": "。", "start_time": .36, "end_time": .36},
+            ]}]
+        assert model is pipe.spk_model
+        return [{"spk_embedding": SimpleNamespace(detach=lambda: SimpleNamespace(cpu=lambda: np.zeros((1, 2))))}]
+
+    def cluster(vectors, oracle_num):
+        assert vectors.shape == (2, 2) and oracle_num == 2
+        return [0, 1]
+
+    def postprocess(intervals, vad, labels, arrays, return_spk_center):
+        assert intervals == [[.3, .9], [1.2, 2.]]
+        assert not return_spk_center
+        return [[a, b, speaker] for (a, b), speaker in zip(intervals, labels)]
+
+    class Vectors(np.ndarray):
+        def numpy(self):
+            return np.asarray(self)
+
+    pipe.inference = inference
+    pipe.cb_model = cluster
+    monkeypatch.setitem(sys.modules, "funasr.models.campplus.utils",
+                        SimpleNamespace(sv_chunk=lambda windows: windows, postprocess=postprocess))
+    engine = SpeechEngine.__new__(SpeechEngine)
+    engine.pipeline = pipe
+    engine.torch = SimpleNamespace(inference_mode=nullcontext, from_numpy=lambda x: x,
+                                   cat=lambda xs, dim: np.concatenate(xs, axis=dim).view(Vectors))
+    result = engine.transcribe(clip, 2, None, .5)
+    assert calls == [9600, 12800]
+    assert [row["speaker_id"] for row in result["segments"]] == ["speaker_0", "speaker_1"]
+    assert result["timestamps_ms"] == [[360, 660], [660, 660], [1260, 1560], [1560, 1560]]

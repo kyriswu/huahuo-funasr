@@ -3,7 +3,7 @@ name: Notify Auth elon
 on:
   workflow_run:
     workflows:
-      - SenseVoiceSmall CPU
+      - Fun-ASR-Nano images
     types: [completed]
 
 permissions:

@@ -27,7 +27,6 @@ def _is_zip_checkpoint(path: Path) -> bool:
 def mapped_checkpoints(model_root: Path):
     checkpoints = {
         (model_root / "asr" / "model.pt").resolve(),
-        (model_root / "punc" / "model.pt").resolve(),
     }
     owner = get_ident()
     loader = import_module("funasr.train_utils.load_pretrained_model")

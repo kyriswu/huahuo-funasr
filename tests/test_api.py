@@ -57,6 +57,7 @@ def test_probe_and_enrollment_lifecycle(client, audio_bytes):
     ready = client.get("/readyz")
     assert ready.status_code == 200
     assert ready.json()["max_concurrency"] == 1
+    assert ready.json()["asr_model"] == "Fun-ASR-Nano-2512"
     registered = client.post("/v1/voiceprints/alice", files={"file": ("audio.wav", audio_bytes)}, data={"name": "Alice"})
     assert registered.status_code == 201
     assert "embedding" not in registered.json()
@@ -264,7 +265,7 @@ def test_auto_cpu_slots_process_parallel_transcriptions(tmp_path, audio_bytes, m
     monkeypatch.delenv("CPU_WORKERS", raising=False)
     monkeypatch.delenv("CPU_THREADS", raising=False)
     monkeypatch.setattr("app.settings.available_cpu_threads", lambda: 8)
-    monkeypatch.setattr("app.settings.available_memory_bytes", lambda: 8 * 2**30)
+    monkeypatch.setattr("app.settings.available_memory_bytes", lambda: 16 * 2**30)
     barrier = threading.Barrier(2, timeout=5)
     assigned_engines = []
 
