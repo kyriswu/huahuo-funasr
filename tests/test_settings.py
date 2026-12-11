@@ -2,6 +2,7 @@ import os
 
 import pytest
 
+from app.cpu_resources import cpu_counters
 from app.gpu_resources import plan_gpu_inference
 from app.settings import Settings
 
@@ -79,6 +80,12 @@ def test_cpu_threads_read_v1_cpu_controller(cpu_cgroup_files):
     (group / "cpu.cfs_period_us").write_text("100000\n")
     settings = Settings.from_env()
     assert (settings.cpu_workers, settings.cpu_threads) == (2, 4)
+
+
+def test_cpu_pressure_reads_usage_without_throttle_counters(tmp_path):
+    stat = tmp_path / "cpu.stat"
+    stat.write_text("usage_usec 1234567\nuser_usec 1000000\nsystem_usec 234567\n")
+    assert cpu_counters(stat) == (None, None, 1.234567)
 
 
 def test_unlimited_or_missing_cgroup_uses_visible_cpus(cpu_cgroup_files, monkeypatch):

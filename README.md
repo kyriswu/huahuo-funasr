@@ -66,7 +66,7 @@ python -m scripts.benchmark_cpu --workers 2 --threads 1 --file /data/sample.wav
 
 单份音频默认最多六小时（`21600` 秒），可通过 `MAX_AUDIO_SECONDS` 调低上限。单文件默认最多 1024 MiB，上传和解码临时文件在解码结束后清理。
 
-`GET /readyz` 在至少一路模型就绪后返回 `status`、`asr_model`（`Fun-ASR-Nano-2512`）、`device` 和 `max_concurrency`。`max_concurrency` 是当前已加载的推理槽位总数，包含正在使用的槽位，随后台加载完成逐步增加。若后台加载失败，服务继续使用已就绪的槽位，并在日志记录失败。转写和声纹接口共享槽位，每个推理请求在接收上传正文前占用一个槽位，槽位忙时返回 `429` 和 `Retry-After: 2`。
+`GET /readyz` 在至少一路模型就绪后返回 `status`、`asr_model`（`Fun-ASR-Nano-2512`）、`device` 和 `max_concurrency`。`max_concurrency` 是当前接单上限，包含正在使用的槽位。GPU 上限随模型就绪和容器 CPU 压力调整。若后台加载失败，服务继续使用已就绪的槽位，并在日志记录失败。转写和声纹接口共享槽位，每个推理请求在接收上传正文前占用一个槽位，槽位忙时返回 `429` 和 `Retry-After: 2`。
 
 `huahuo-server` 按业务任务 ID 持久化队列和原始音频引用，待 `/readyz` 返回 `200` 后按轮询到的实例容量投递。FunASR 接单后直接运行，遇到 `429` 时可由业务端退避重试。队列和在途任务清空且结果已确认后，再进入缩容倒计时。Prometheus 的 `funasr_startup_duration_seconds` 记录到第一路就绪的时间，`funasr_inference_capacity` 报告当前就绪路数。
 

@@ -74,19 +74,19 @@ def cpu_quota_stat() -> tuple[Path, float] | None:
     return stat, min(quota, _cpu_affinity())
 
 
-def cpu_counters(path: Path) -> tuple[int, int, float | None] | None:
+def cpu_counters(path: Path) -> tuple[int | None, int | None, float | None] | None:
     counters = dict(line.split() for line in _read_text(path).splitlines() if len(line.split()) == 2)
     try:
         periods, throttled = int(counters["nr_periods"]), int(counters["nr_throttled"])
     except (KeyError, ValueError):
-        return None
+        periods, throttled = None, None
     try:
         usage = int(counters["usage_usec"]) / 1e6 if "usage_usec" in counters else (
             int(_read_text(path.with_name("cpuacct.usage"))) / 1e9
         )
     except ValueError:
         usage = None
-    return periods, throttled, usage
+    return (periods, throttled, usage) if periods is not None or usage is not None else None
 
 
 def _cpu_affinity() -> int:

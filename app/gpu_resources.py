@@ -20,21 +20,24 @@ class CpuPressure:
     """Change admission after two consecutive windows agree."""
     def __init__(self, capacity: float):
         self.capacity = capacity
-        self.previous: tuple[int, int, float | None] | None = None
+        self.previous: tuple[int | None, int | None, float | None] | None = None
         self.previous_time = 0.0
         self.direction = 0
 
-    def step(self, current: tuple[int, int, float | None] | None, now: float, busy: bool, demand: bool) -> int:
+    def step(self, current: tuple[int | None, int | None, float | None] | None, now: float, busy: bool, demand: bool) -> int:
         previous, self.previous = self.previous, current
         elapsed, self.previous_time = now - self.previous_time, now
         direction = 0
         if previous is not None and current is not None and elapsed > 0:
-            periods = current[0] - previous[0]
-            throttled = current[1] - previous[1]
-            quota_pressure = throttled / periods if periods > 0 and throttled >= 0 else None
+            quota_pressure = None
+            old_periods, old_throttled, old_usage = previous
+            periods, throttled, cpu_usage = current
+            if periods is not None and old_periods is not None and periods > old_periods:
+                if throttled is not None and old_throttled is not None and throttled >= old_throttled:
+                    quota_pressure = (throttled - old_throttled) / (periods - old_periods)
             usage = None
-            if previous[2] is not None and current[2] is not None and current[2] >= previous[2]:
-                usage = (current[2] - previous[2]) / (elapsed * self.capacity)
+            if old_usage is not None and cpu_usage is not None and cpu_usage >= old_usage:
+                usage = (cpu_usage - old_usage) / (elapsed * self.capacity)
             high_usage = usage is not None and usage >= 0.90
             high_throttle = quota_pressure is not None and quota_pressure >= 0.25
             if busy and (high_usage or high_throttle):

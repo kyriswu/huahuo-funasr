@@ -225,7 +225,9 @@ def test_cpu_pressure_changes_gpu_admission_without_interruption(tmp_path, audio
         throttled += 50 if signal == "throttling" and pressured.is_set() else 0
         usage += (now - previous) * (4 if pressured.is_set() else 1)
         previous = now
-        return periods, throttled, usage if signal == "usage" else None
+        if signal == "usage":
+            return None, None, usage
+        return periods, throttled, None
 
     def make_engine(settings):
         engine = FakeEngine(settings)
