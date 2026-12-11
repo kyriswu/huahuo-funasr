@@ -3,10 +3,11 @@ from functools import partial
 import logging
 from queue import Empty, SimpleQueue
 import secrets
+from threading import Lock
 import time
 from typing import Annotated, BinaryIO
 
-from anyio import create_task_group
+from anyio import create_task_group, sleep
 from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -20,8 +21,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.audio import AudioClip, AudioError, AudioTooLarge, decode_audio
 from app.callbacks import CallbackTarget, parse_callback_target
+from app.cpu_resources import cpu_quota_stat, cpu_throttle_counters
 from app.engine import SpeechEngine
-from app.gpu_resources import gpu_workers_that_fit, plan_gpu_inference
+from app.gpu_resources import CPU_SAMPLE_SECONDS, CpuPressure, gpu_workers_that_fit, plan_gpu_inference
 from app.metrics import Metrics
 from app.settings import Settings
 from app.tasks import TaskError, TaskManager, prepare_upload
@@ -50,8 +52,20 @@ class TaskResultResponse(Response):
 
 
 def release_engine(state, engine):
-    state.metrics.inference_active.dec()
-    state.inference_engines.put_nowait(engine)
+    with state.admission_lock:
+        state.active_engines -= 1
+        state.metrics.inference_active.dec()
+        state.inference_engines.put_nowait(engine)
+
+
+def acquire_engine(state):
+    with state.admission_lock:
+        if state.active_engines >= state.admission_limit:
+            raise Empty
+        engine = state.inference_engines.get_nowait()
+        state.active_engines += 1
+        state.metrics.inference_active.inc()
+        return engine
 
 
 def processing_failure(error: Exception, metrics: Metrics) -> tuple[int, dict[str, str]]:
@@ -86,11 +100,11 @@ class InferenceRoute(APIRoute):
                     raise TaskError(429, "A task submission replay is in progress; retry later")
             else:
                 try:
-                    engine = state.inference_engines.get_nowait()
+                    engine = acquire_engine(state)
                 except Empty:
+                    state.last_rejection = time.monotonic()
                     state.metrics.inference_rejected.inc()
                     raise HTTPException(429, "Inference is busy; retry later", headers={"Retry-After": "2"}) from None
-                state.metrics.inference_active.inc()
             try:
                 request.state.inference_engine = engine
                 response = await handle(request)
@@ -162,10 +176,16 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
             metrics.listen(settings.metrics_port) if settings.metrics_port is not None else None
         )
         try:
-            runtime_settings = (
-                await run_in_threadpool(plan_gpu_inference, settings) if worker_device == "GPU" else settings
+            gpu_plan = (
+                await run_in_threadpool(plan_gpu_inference, settings) if worker_device == "GPU" else None
             )
+            runtime_settings = gpu_plan.settings if gpu_plan else settings
             worker_count = runtime_settings.inference_workers
+            initial_count = gpu_plan.initial_workers if gpu_plan else worker_count
+            state.admission_lock = Lock()
+            state.admission_limit = initial_count
+            state.active_engines = 0
+            state.last_rejection = -float("inf")
             engine = state.engine = await run_in_threadpool(engine_factory, runtime_settings)
             state.store = VoiceprintStore(settings.data_dir / "voiceprints", engine.model_id)
             slots = state.inference_engines = SimpleQueue()
@@ -180,28 +200,56 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
                 logger.info("%s inference workers ready: %d/%d (%d CPU threads each)",
                             worker_device, state.ready_engines, worker_count, runtime_settings.cpu_threads)
 
-            async def load_remaining():
-                load_engine = partial(engine_factory, runtime_settings)
-                if engine_factory is SpeechEngine:
-                    load_engine = partial(load_engine, verified_models=(engine.lock, engine.model_id))
-                while 0 < state.ready_engines < worker_count:
-                    index = state.ready_engines + 1
-                    try:
-                        if worker_device == "GPU":
-                            capacity = await run_in_threadpool(gpu_workers_that_fit, runtime_settings, state.ready_engines)
-                            if not state.ready_engines:
-                                return
-                            if capacity < index:
-                                logger.warning("CUDA memory limits worker pool to %d ready workers", state.ready_engines)
-                                return
-                        loaded_engine = await run_in_threadpool(load_engine)
-                    except Exception:
-                        logger.exception("Failed to load %s inference worker %d/%d; continuing with %d ready workers",
-                                         worker_device, index, worker_count, state.ready_engines)
+            load_engine = partial(engine_factory, runtime_settings)
+            if engine_factory is SpeechEngine:
+                load_engine = partial(load_engine, verified_models=(engine.lock, engine.model_id))
+
+            async def load_one():
+                index = state.ready_engines + 1
+                try:
+                    if gpu_plan:
+                        fits = await run_in_threadpool(gpu_workers_that_fit, runtime_settings, state.ready_engines)
+                        if not state.ready_engines:
+                            return False
+                        if fits < index:
+                            logger.warning("CUDA memory limits worker pool to %d ready workers", state.ready_engines)
+                            return False
+                    loaded_engine = await run_in_threadpool(load_engine)
+                except Exception:
+                    logger.exception("Failed to load %s inference worker %d/%d; continuing with %d ready workers",
+                                     worker_device, index, worker_count, state.ready_engines)
+                    return False
+                if not state.ready_engines:
+                    return False
+                publish_engine(loaded_engine)
+                return True
+
+            async def manage_workers():
+                ceiling = worker_count
+                while 0 < state.ready_engines < initial_count:
+                    if not await load_one():
+                        ceiling = state.ready_engines
+                        state.admission_limit = ceiling
                         break
+                stats = await run_in_threadpool(cpu_quota_stat) if gpu_plan and ceiling > 1 else None
+                if stats is None:
+                    return
+                pressure = CpuPressure()
+                while state.ready_engines:
+                    await sleep(CPU_SAMPLE_SECONDS)
+                    sample = await run_in_threadpool(cpu_throttle_counters, stats)
                     if not state.ready_engines:
                         return
-                    publish_engine(loaded_engine)
+                    busy = state.active_engines > 0
+                    demand = busy and time.monotonic() - state.last_rejection <= 2 * CPU_SAMPLE_SECONDS
+                    direction = pressure.step(sample, busy, demand)
+                    limit = max(1, min(ceiling, state.admission_limit + direction))
+                    if limit > state.ready_engines and not await load_one():
+                        ceiling = state.ready_engines
+                        continue
+                    if limit != state.admission_limit:
+                        state.admission_limit = limit
+                        logger.info("GPU inference admission limit=%d ready=%d", limit, state.ready_engines)
 
             metrics.attach_engine(engine, settings.device)
             publish_engine(engine)
@@ -209,7 +257,7 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
             metrics.ready.set(1)
             async with create_task_group() as loaders:
                 if worker_count > 1:
-                    loaders.start_soon(load_remaining)
+                    loaders.start_soon(manage_workers)
                 try:
                     yield
                 finally:
@@ -218,6 +266,7 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
                     metrics.inference_capacity.set(0)
                     # Drain work already in progress. The loader will not publish or start another engine.
                     await run_in_threadpool(tasks.close)
+                    loaders.cancel_scope.cancel()
         finally:
             if server is not None:
                 await run_in_threadpool(server.shutdown)
@@ -327,7 +376,8 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
         if not count:
             raise HTTPException(503, "Models are not ready")
         response.headers["Cache-Control"] = "no-store"
-        return {"status": "ready", "asr_model": "Fun-ASR-Nano-2512", "device": settings.device, "max_concurrency": count}
+        return {"status": "ready", "asr_model": "Fun-ASR-Nano-2512", "device": settings.device,
+                "max_concurrency": min(count, request.app.state.admission_limit)}
 
     @inference.post("/v1/transcriptions", dependencies=[Depends(check_token)], summary="同步转写",
                     description="直接返回结果。传入 callback_url 时，返回 202 和任务 ID 并异步发送签名事件。",

@@ -50,6 +50,36 @@ def _cgroup_paths(controller):
                 break
 
 
+def _cpu_quota(directory: Path, unified: bool) -> float | None:
+    if unified:
+        values = _read_text(directory / "cpu.max").split()
+    else:
+        values = [_read_text(directory / name) for name in ("cpu.cfs_quota_us", "cpu.cfs_period_us")]
+    try:
+        quota, period = map(int, values)
+    except ValueError:
+        return None
+    return quota / period if quota > 0 and period > 0 else None
+
+
+def cpu_quota_stat() -> Path | None:
+    """Use the counters of the tightest visible CPU quota."""
+    limits = []
+    for directory, unified in _cgroup_paths("cpu"):
+        quota = _cpu_quota(directory, unified)
+        if quota is not None:
+            limits.append((quota, directory / "cpu.stat"))
+    return min(limits, key=lambda item: item[0])[1] if limits else None
+
+
+def cpu_throttle_counters(path: Path) -> tuple[int, int] | None:
+    counters = dict(line.split() for line in _read_text(path).splitlines() if len(line.split()) == 2)
+    try:
+        return int(counters["nr_periods"]), int(counters["nr_throttled"])
+    except (KeyError, ValueError):
+        return None
+
+
 def available_cpu_threads() -> int:
     """Bound inference threads by CPU affinity and the visible cgroup hierarchy."""
     try:
@@ -59,16 +89,9 @@ def available_cpu_threads() -> int:
     threads = affinity or 1
 
     for directory, unified in _cgroup_paths("cpu"):
-        if unified:
-            values = _read_text(directory / "cpu.max").split()
-        else:
-            values = [_read_text(directory / name) for name in ("cpu.cfs_quota_us", "cpu.cfs_period_us")]
-        try:
-            quota, period = map(int, values)
-        except ValueError:
-            continue  # Missing, malformed or unlimited quota.
-        if quota > 0 and period > 0:
-            threads = min(threads, max(1, quota // period))
+        quota = _cpu_quota(directory, unified)
+        if quota is not None:
+            threads = min(threads, max(1, int(quota)))
     return threads
 
 
