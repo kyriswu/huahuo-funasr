@@ -42,6 +42,8 @@ class SpeechEngine:
         with checkpoint_loading:
             self.pipeline = AutoModel(
                 model=str(settings.model_root / "asr"),
+                # A shared RNG makes Nano's dither depend on concurrent requests and model loads.
+                frontend_conf={"dither": 0.0} if settings.device.startswith("cuda") else {},
                 vad_model=str(settings.model_root / "vad"),
                 spk_model=str(settings.model_root / "speaker"),
                 vad_kwargs={"max_single_segment_time": min(30, settings.batch_size_s) * 1000},
