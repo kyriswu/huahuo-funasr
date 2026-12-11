@@ -12,8 +12,6 @@ DEFAULT_CPU_THREADS = 4
 DEFAULT_MAX_PENDING_TASKS = 16
 # Each CPU worker loads its own models. Leave room for initialization and inference.
 AUTO_WORKER_MEMORY_BYTES = 8 * 2**30
-# The A10 long recording peaked at 3.65 GiB of PyTorch reserved memory.
-DEFAULT_GPU_WORKER_MEMORY_MIB = 4096
 
 
 @dataclass(frozen=True)
@@ -42,25 +40,12 @@ class Settings:
     metrics_port: int | None = None
     model_checkpoint_mmap: bool = False
     cpu_workers: int = 1
-    gpu_workers: int | None = 1
-    gpu_worker_memory_mib: int = DEFAULT_GPU_WORKER_MEMORY_MIB
-    auto_gpu_threads: bool = False
-
-    @property
-    def inference_workers(self) -> int:
-        return self.cpu_workers if self.device == "cpu" else (self.gpu_workers or 1)
 
     def __post_init__(self):
         if not re.fullmatch(r"cpu|cuda(?::\d+)?", self.device):
             raise ValueError("DEVICE must be cpu, cuda, or cuda:N")
         if self.cpu_workers < 1 or (self.cpu_workers > 1 and self.device != "cpu"):
             raise ValueError("CPU_WORKERS must be positive and multiple workers require CPU inference")
-        if self.gpu_workers is not None and self.gpu_workers < 1:
-            raise ValueError("GPU_WORKERS must be auto or a positive integer")
-        if self.device == "cpu" and self.gpu_workers not in (None, 1):
-            raise ValueError("Multiple GPU workers require CUDA inference")
-        if self.gpu_worker_memory_mib < 1:
-            raise ValueError("GPU_WORKER_MEMORY_MIB must be positive")
         if self.metrics_port is not None and not 0 <= self.metrics_port <= 65535:
             raise ValueError("METRICS_PORT must be a valid TCP port")
         for field in (
@@ -87,15 +72,13 @@ class Settings:
             raise ValueError("MODEL_CHECKPOINT_MMAP must be 0 or 1")
         device = os.getenv("DEVICE", "cuda:0")
         workers_setting = os.getenv("CPU_WORKERS", "auto" if device == "cpu" else "1")
-        threads_setting = os.getenv("CPU_THREADS", "auto")
+        threads_setting = os.getenv("CPU_THREADS", "auto" if device == "cpu" else str(DEFAULT_CPU_THREADS))
         auto_workers = device == "cpu" and workers_setting == "auto"
         cpu_workers = 1 if workers_setting == "auto" else int(workers_setting)
-        gpu_setting = os.getenv("GPU_WORKERS", "1" if device == "cpu" else "auto")
-        gpu_workers = None if gpu_setting == "auto" else int(gpu_setting)
         cpu_threads = DEFAULT_CPU_THREADS if threads_setting == "auto" else int(threads_setting)
         if cpu_threads < 1:
             raise ValueError("CPU_THREADS must be positive")
-        if device == "cpu" and (auto_workers or threads_setting == "auto"):
+        if auto_workers or threads_setting == "auto":
             budget = available_cpu_threads()
             if auto_workers:
                 cpu_workers = max(1, budget // cpu_threads)
@@ -106,7 +89,8 @@ class Settings:
             if threads_setting == "auto":
                 if cpu_workers > budget:
                     raise ValueError(f"CPU_WORKERS exceeds the available CPU budget ({budget})")
-                cpu_threads = min(DEFAULT_CPU_THREADS, budget // max(1, cpu_workers))
+                threads_per_worker = budget // max(1, cpu_workers)
+                cpu_threads = min(DEFAULT_CPU_THREADS, threads_per_worker) if device == "cpu" else threads_per_worker
         return cls(
             model_root=Path(os.getenv("MODEL_ROOT", "/opt/models")),
             model_lock=Path(os.getenv("MODEL_LOCK", "/opt/app/model-lock.json")),
@@ -115,9 +99,6 @@ class Settings:
             api_token=os.getenv("API_TOKEN", ""),
             cpu_threads=cpu_threads,
             cpu_workers=cpu_workers,
-            gpu_workers=gpu_workers,
-            gpu_worker_memory_mib=int(os.getenv("GPU_WORKER_MEMORY_MIB", str(DEFAULT_GPU_WORKER_MEMORY_MIB))),
-            auto_gpu_threads=device != "cpu" and threads_setting == "auto",
             max_upload_mb=int(os.getenv("MAX_UPLOAD_MB", str(DEFAULT_MAX_UPLOAD_MB))),
             max_audio_seconds=int(os.getenv("MAX_AUDIO_SECONDS", str(MAX_TRANSCRIPTION_SECONDS))),
             max_voiceprint_seconds=int(os.getenv("MAX_VOICEPRINT_SECONDS", "120")),
@@ -126,7 +107,7 @@ class Settings:
             batch_size_s=int(os.getenv("BATCH_SIZE_S", "120")),
             max_speakers=int(os.getenv("MAX_SPEAKERS", "15")),
             voiceprint_threshold=float(os.getenv("VOICEPRINT_THRESHOLD", "0.5")),
-            max_pending_tasks=int(os.getenv("MAX_PENDING_TASKS", str(max(DEFAULT_MAX_PENDING_TASKS, cpu_workers, gpu_workers or 1)))),
+            max_pending_tasks=int(os.getenv("MAX_PENDING_TASKS", str(max(DEFAULT_MAX_PENDING_TASKS, cpu_workers)))),
             max_task_result_mb=int(os.getenv("MAX_TASK_RESULT_MB", "16")),
             task_status_ttl_seconds=int(os.getenv("TASK_STATUS_TTL_SECONDS", "3600")),
             task_history_limit=int(os.getenv("TASK_HISTORY_LIMIT", "1024")),
