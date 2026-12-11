@@ -190,3 +190,25 @@ def test_engine_offsets_each_vad_and_clusters_all_windows_once(monkeypatch):
     assert calls == [9600, 12800]
     assert [row["speaker_id"] for row in result["segments"]] == ["speaker_0", "speaker_1"]
     assert result["timestamps_ms"] == [[360, 660], [660, 660], [1260, 1560], [1560, 1560]]
+
+
+def test_engine_serializes_missing_ctc_with_vad_bounds_and_no_guessed_speaker(caplog):
+    engine = SpeechEngine.__new__(SpeechEngine)
+    engine.lock = {"models": {"asr": {"repo": "Fun-ASR-Nano-2512", "revision": "test-revision"}}}
+    engine.pipeline = SimpleNamespace(model=SimpleNamespace(ctc_tokenizer=None))
+    engine.torch = SimpleNamespace(inference_mode=nullcontext)
+    raw = {"text": "继续。", "timestamps": [], "timestamp_alignment_failure": {
+        "reason": "insufficient_ctc_frames", "error_type": "RuntimeError",
+    }}
+    engine._infer = lambda *_: ([(200, 900, raw)],
+                                [(.2, .5, 0), (.5, .9, 1)], None)
+    result = engine.transcribe(AudioClip(np.zeros(16000, dtype=np.float32)), None, None, .5)
+
+    assert result["text"] == "继续。"
+    assert result["segments"] == [{"start_ms": 200, "end_ms": 900, "text": "继续。",
+                                   "speaker_id": None, "timestamps_ms": []}]
+    assert result["timestamps_ms"] == result["speakers"] == []
+    assert "revision=test-revision missing=1 intervals=1" in caplog.text
+    assert "missing_ms=700 audio_ms=1000" in caplog.text
+    assert "insufficient_ctc_frames:RuntimeError" in caplog.text
+    assert "继续。" not in caplog.text

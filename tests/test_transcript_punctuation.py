@@ -71,11 +71,25 @@ def test_multi_id_unicode_character_remains_intact_at_a_turn():
     assert text == "郗好" and len(pairs) == 3
 
 
-@pytest.mark.parametrize("stamps", [None, [], [{"token":"字","start_time":.2,"end_time":.1}],
+@pytest.mark.parametrize("stamps", [[{"token":"字","start_time":.2,"end_time":.1}],
                                    [{"token":"字","start_time":0,"end_time":4.0}]])
 def test_unusable_ctc_timing_fails_explicitly(stamps):
     with pytest.raises(RuntimeError, match="Nano"):
         transcript_parts([(0, 1000, {"text":"字","timestamps":stamps})], [(0, 1, 0)], None)
+
+
+@pytest.mark.parametrize(("raw", "turns", "speaker"), [
+    ({"text": "继续。", "timestamps": []}, [(0., 1., 0)], 0),
+    ({"text": "继续。", "timestamps": None}, [(0., .5, 0), (.5, 1., 1)], None),
+    ({"text": "继续。"}, [(0., .2, 0), (.8, 1., 1)], None),
+])
+def test_missing_ctc_preserves_text_and_segment_bounds(raw, turns, speaker):
+    chunks = [chunk(["好。"], 0, 200), (200, 800, raw), chunk(["再见。"], 800, 1000)]
+    text, rows = transcript_parts(chunks, turns, None)
+    assert text == "好。 继续。 再见。"
+    assert [(row.start, row.end) for row in rows] == [(0, 60), (200, 800), (800, 860)]
+    assert rows[1].speaker == speaker
+    assert [row.stamps for row in rows] == [[[0, 60]], [], [[800, 860]]]
 
 
 def test_no_speaker_intervals_cannot_be_silently_labelled_as_speaker_zero():
