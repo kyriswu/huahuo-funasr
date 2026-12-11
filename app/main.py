@@ -21,6 +21,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.audio import AudioClip, AudioError, AudioTooLarge, decode_audio
 from app.callbacks import CallbackTarget, parse_callback_target
 from app.engine import SpeechEngine
+from app.gpu_resources import gpu_workers_that_fit, plan_gpu_inference
 from app.metrics import Metrics
 from app.settings import Settings
 from app.tasks import TaskError, TaskManager, prepare_upload
@@ -149,6 +150,7 @@ class RequestGuard:
 def create_app(settings: Settings | None = None, engine_factory=None, callback_sender=None) -> FastAPI:
     settings = settings or Settings.from_env()
     engine_factory = SpeechEngine if engine_factory is None else engine_factory
+    worker_device = "CPU" if settings.device == "cpu" else "GPU"
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -160,32 +162,42 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
             metrics.listen(settings.metrics_port) if settings.metrics_port is not None else None
         )
         try:
-            engine = state.engine = await run_in_threadpool(engine_factory, settings)
+            runtime_settings = (
+                await run_in_threadpool(plan_gpu_inference, settings) if worker_device == "GPU" else settings
+            )
+            worker_count = runtime_settings.inference_workers
+            engine = state.engine = await run_in_threadpool(engine_factory, runtime_settings)
             state.store = VoiceprintStore(settings.data_dir / "voiceprints", engine.model_id)
             slots = state.inference_engines = SimpleQueue()
             tasks = state.tasks = TaskManager(
-                settings, metrics, process_task_audio, lambda engine: release_engine(state, engine), callback_sender,
+                runtime_settings, metrics, process_task_audio, lambda engine: release_engine(state, engine), callback_sender,
             )
 
             def publish_engine(loaded_engine):
                 slots.put_nowait(loaded_engine)
                 state.ready_engines += 1
                 metrics.inference_capacity.set(state.ready_engines)
-                if settings.device == "cpu":
-                    logger.info("CPU inference workers ready: %d/%d (%d threads each)",
-                                state.ready_engines, settings.cpu_workers, settings.cpu_threads)
+                logger.info("%s inference workers ready: %d/%d (%d CPU threads each)",
+                            worker_device, state.ready_engines, worker_count, runtime_settings.cpu_threads)
 
             async def load_remaining():
-                load_engine = partial(engine_factory, settings)
+                load_engine = partial(engine_factory, runtime_settings)
                 if engine_factory is SpeechEngine:
                     load_engine = partial(load_engine, verified_models=(engine.lock, engine.model_id))
-                while 0 < state.ready_engines < settings.cpu_workers:
+                while 0 < state.ready_engines < worker_count:
                     index = state.ready_engines + 1
                     try:
+                        if worker_device == "GPU":
+                            capacity = await run_in_threadpool(gpu_workers_that_fit, runtime_settings, state.ready_engines)
+                            if not state.ready_engines:
+                                return
+                            if capacity < index:
+                                logger.warning("CUDA memory limits worker pool to %d ready workers", state.ready_engines)
+                                return
                         loaded_engine = await run_in_threadpool(load_engine)
                     except Exception:
-                        logger.exception("Failed to load CPU inference worker %d/%d; continuing with %d ready workers",
-                                         index, settings.cpu_workers, state.ready_engines)
+                        logger.exception("Failed to load %s inference worker %d/%d; continuing with %d ready workers",
+                                         worker_device, index, worker_count, state.ready_engines)
                         break
                     if not state.ready_engines:
                         return
@@ -196,7 +208,7 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
             metrics.startup.set(time.monotonic() - started)
             metrics.ready.set(1)
             async with create_task_group() as loaders:
-                if settings.cpu_workers > 1:
+                if worker_count > 1:
                     loaders.start_soon(load_remaining)
                 try:
                     yield

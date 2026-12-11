@@ -1,3 +1,4 @@
+from collections import Counter
 from contextlib import nullcontext
 import copy
 import logging
@@ -110,7 +111,8 @@ class SpeechEngine:
             if len(results) != 1:
                 raise RuntimeError("Expected one Nano result per speech interval")
             raw = results[0]
-            chunks.append((start, end, {"text": raw["text"], "timestamps": raw.get("timestamps")}))
+            chunks.append((start, end, {"text": raw["text"], "timestamps": raw.get("timestamps"),
+                                        "timestamp_alignment_failure": raw.get("timestamp_alignment_failure")}))
             windows = sv_chunk([[start / 1000, end / 1000, samples]])
             items = pipe.inference(
                 [window[2] for window in windows], model=pipe.spk_model,
@@ -133,8 +135,15 @@ class SpeechEngine:
         started = time.perf_counter()
         with self.torch.inference_mode():
             chunks, turns, centers = self._infer(clip, speaker_count, records is not None)
-        text, parts = transcript_parts(chunks, turns, self.pipeline.model.ctc_tokenizer)
-        speaker_ids = sorted({part.speaker for part in parts})
+        alignment_failures = Counter()
+        text, parts = transcript_parts(chunks, turns, self.pipeline.model.ctc_tokenizer, alignment_failures)
+        if alignment_failures:
+            model = self.lock["models"]["asr"]
+            missing_ms = sum(part.end - part.start for part in parts if part.interval is not None)
+            logger.warning("Nano CTC fallback model=%s revision=%s missing=%d intervals=%d missing_ms=%d audio_ms=%d reasons=%s",
+                           model["repo"], model["revision"], sum(alignment_failures.values()), len(chunks),
+                           missing_ms, round(clip.duration_seconds * 1000), dict(alignment_failures))
+        speaker_ids = sorted({part.speaker for part in parts if part.speaker is not None})
         speakers = []
         for index in speaker_ids:
             speaker = {"speaker_id": f"speaker_{index}"}
@@ -146,7 +155,7 @@ class SpeechEngine:
         segments = [{
             "start_ms": int(part.start), "end_ms": int(part.end),
             "text": part.text,
-            "speaker_id": f"speaker_{part.speaker}",
+            "speaker_id": f"speaker_{part.speaker}" if part.speaker is not None else None,
             "timestamps_ms": [[int(a), int(b)] for a, b in part.stamps],
         } for part in parts]
         elapsed = time.perf_counter() - started

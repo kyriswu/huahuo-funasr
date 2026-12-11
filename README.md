@@ -114,6 +114,8 @@ curl --fail-with-body http://127.0.0.1:8000/v1/transcriptions \
 
 已知人数可增加 `-F speaker_count=2`。响应包含 `text`、`timestamps_ms`、`segments` 和 `speakers`。音频位置以毫秒计，`duration_seconds` 和 `processing_seconds` 以秒计。
 
+识别片段缺少 CTC 对齐时，仍返回片段文本，`start_ms` 和 `end_ms` 使用语音检测的区间，片段的 `timestamps_ms` 为空。此时只有 CAM++ 明确对应唯一说话人，才填充 `speaker_id`。日志按单次转写汇总模型版本、缺戳片段数、时长和对齐失败原因。
+
 保留 Nano 的原生标点。每个语音区间内用 Nano 的 CTC 对齐结果恢复全局毫秒时间，再按 CAM++ 换人位置和句末标点分段。同一语音区间可以含多名说话人。时间戳按模型 token 计，可能包含标点，不能按字数索引。同一说话人停顿很短的连续短句可以合并，独立数字保留原有边界。
 
 数字沿用模型首次转写的结果，保留中文或阿拉伯数字的原有写法。服务不对数字单独复听或按上下文猜测数值。
@@ -242,6 +244,8 @@ python3 -m venv .venv-deploy
 
 镜像内的 Docker HEALTHCHECK 主要用于本机。ECI/ACK 使用示例中的 `/healthz` 和 `/readyz`。首次启动给模型校验和加载预留时间，长音频提交需要客户端与网关允许相应的请求体大小和上传耗时。
 
+GPU 容器按分配到的 CUDA 设备查询空闲显存，留出余量后四舍五入估算并发，至少启动一路。新增模型前复查显存，容器的内存限制和每路约 2 个 vCPU 的预算也计入上限。每路在同一个服务进程内运行，实际就绪路数以 `/readyz` 为准。
+
 ## 参数
 
 | 环境变量 | 默认值 | 说明 |
@@ -249,8 +253,10 @@ python3 -m venv .venv-deploy
 | `DEVICE` | CPU 镜像为 `cpu`，GPU 镜像为 `cuda:0` | 决定模型使用的设备 |
 | `API_TOKEN` | 空 | 非空时 `/v1/*` 要求 Bearer token；探针不鉴权 |
 | `DATA_DIR` | `/data` | 声纹目录的父目录 |
-| `CPU_THREADS` | CPU 镜像为 `auto`，GPU 镜像为 `4` | 每路推理和聚类的 CPU 线程数。CPU 用 `auto` 时每路最多 4 个线程，也可指定正整数 |
-| `CPU_WORKERS` | CPU 镜像为 `auto`，GPU 镜像为 `1` | 同时推理的路数。CPU 的 `auto` 根据核数和内存计算，正整数可覆盖自动路数 |
+| `CPU_THREADS` | `auto` | 按推理路数分配 CPU 线程，每路最多 4 个，也可指定正整数 |
+| `CPU_WORKERS` | CPU 镜像为 `auto` | CPU 同时推理的路数。`auto` 根据核数和内存计算，正整数可覆盖自动路数 |
+| `GPU_WORKERS` | GPU 镜像为 `auto` | 启动时根据当前设备的空闲显存估算路数。正整数可设上限，每路独立加载模型，`/readyz` 返回已就绪的路数 |
+| `GPU_WORKER_MEMORY_MIB` | `4096` | 每路推理的显存估算。修改前用同规格 GPU 和最长录音测量显存峰值 |
 | `METRICS_PORT` | 空 | 独立的 Prometheus 抓取端口，ASK 验证使用 `9464` |
 | `MODEL_CHECKPOINT_MMAP` | `0` | `0` 为常规加载，`1` 为实验模式，对兼容 ZIP 格式的 ASR 和标点权重启用内存映射 |
 | `BATCH_SIZE_S` | `120` | Nano 每次识别一个 VAD 区间，单区间上限为该值与 30 秒的较小值 |

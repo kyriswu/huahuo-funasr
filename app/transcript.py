@@ -1,6 +1,7 @@
 """Bind Nano's native text and CTC timing to CAM++ turns before splitting sentences."""
 
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass
 import math
 import re
@@ -10,17 +11,18 @@ import unicodedata
 @dataclass
 class TranscriptPart:
     text: str
-    speaker: int
+    speaker: int | None
     stamps: list[list[int]]
     gap: str = ""
+    interval: tuple[int, int] | None = None
 
     @property
     def start(self):
-        return self.stamps[0][0]
+        return self.interval[0] if self.interval is not None else self.stamps[0][0]
 
     @property
     def end(self):
-        return self.stamps[-1][1]
+        return self.interval[1] if self.interval is not None else self.stamps[-1][1]
 
 
 # A CTC frame is 60 ms. Padding the final frame may extend it beyond the VAD cut.
@@ -29,6 +31,8 @@ _CLOSERS = "”’」』》】）)]\"'"
 _END = re.compile(r"[。！？!?；;]|(?<!\.)\.(?![.\d])")
 _REPEATED = re.compile(r"[。，、,]{2,}")
 _LEADING = re.compile(r"^(?:[。，、,；;：:！？!?]|\.(?![.\d]))+\s*")
+_ALIGNMENT_FAILURES = {"insufficient_ctc_frames", "forced_alignment_exception", "no_aligned_tokens"}
+_ALIGNMENT_ERRORS = {"AssertionError", "IndexError", "RuntimeError", "TypeError", "ValueError", "NotImplementedError"}
 
 
 def _offsets(text, values, tokenizer):
@@ -133,7 +137,12 @@ def group_short_clauses(rows: list[TranscriptPart]) -> list[TranscriptPart]:
     return grouped
 
 
-def transcript_parts(chunks, turns, tokenizer):
+def _clean_punctuation(text: str, begins_interval: bool) -> str:
+    text = _REPEATED.sub(lambda match: "。" if "。" in match[0] else match[0][0], text)
+    return _LEADING.sub("", text.lstrip()) if begins_interval else text
+
+
+def transcript_parts(chunks, turns, tokenizer, alignment_failures: Counter[str] | None = None):
     """Return display text and rows. VAD and CAM++ use milliseconds and seconds respectively."""
     starts = [float(t[0]) for t in turns]
     rows = []
@@ -142,20 +151,33 @@ def transcript_parts(chunks, turns, tokenizer):
         if not _spoken(text):
             continue
         values = raw.get("timestamps")
+        gap = " " if rows else ""
         if not values:
-            raise RuntimeError("Nano returned speech without CTC timestamps")
+            if rows and start < rows[-1].end:
+                raise RuntimeError("Nano timestamps overlap between speech intervals")
+            # Use the real VAD interval. Text-level timings and speaker changes
+            # within the interval cannot be reconstructed from the text alone.
+            labels = {int(label) for left, right, label in turns if left < end / 1000 and right > start / 1000}
+            speaker = labels.pop() if len(labels) == 1 else None
+            rows.append(TranscriptPart(_clean_punctuation(text, True).strip(), speaker, [], gap, (start, end)))
+            if alignment_failures is not None:
+                failure = raw.get("timestamp_alignment_failure") or {}
+                reason = failure.get("reason")
+                if reason not in _ALIGNMENT_FAILURES:
+                    reason = "ctc_timestamps_missing" if values is None else "ctc_alignment_empty"
+                error_type = failure.get("error_type")
+                if error_type in _ALIGNMENT_ERRORS:
+                    reason = f"{reason}:{error_type}"
+                alignment_failures[reason] += 1
+            continue
         times = _timings(values, start, end)
         offsets = _offsets(text, values, tokenizer)
         cuts = list(_boundaries(text, offsets, times, turns, starts))
         if rows and times[0][0] < rows[-1].end:
             raise RuntimeError("Nano timestamps overlap between speech intervals")
-        gap = " " if rows else ""
         for j, (first, label) in enumerate(cuts):
             last = cuts[j+1][0] if j+1 < len(cuts) else len(times)
-            piece = text[offsets[first]:offsets[last]]
-            piece = _REPEATED.sub(lambda m: "。" if "。" in m[0] else m[0][0], piece)
-            if first == 0:
-                piece = _LEADING.sub("", piece.lstrip())
+            piece = _clean_punctuation(text[offsets[first]:offsets[last]], first == 0)
             gap += piece[:len(piece) - len(piece.lstrip())]
             rows.append(TranscriptPart(piece.strip(), label, times[first:last], gap))
             gap = piece[len(piece.rstrip()):]
