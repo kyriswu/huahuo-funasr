@@ -113,6 +113,11 @@ FROM runtime AS runtime-gpu
 ENV DEVICE=cuda:0 NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 FROM runtime-${BUILD_PROFILE} AS configured-runtime
+# Apply the Python-only diagnostics after copying the locked dependencies so
+# a change to the diagnostics does not reinstall PyTorch and its CUDA wheels.
+USER root
+RUN --network=none python scripts/instrument_ctc_alignment.py
+USER 10001:10001
 
 FROM configured-runtime AS test
 USER root
