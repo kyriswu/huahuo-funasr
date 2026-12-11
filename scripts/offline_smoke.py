@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import subprocess
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import wave
@@ -49,6 +51,31 @@ def silent_wav() -> bytes:
         target.setframerate(16000)
         target.writeframes(b"\0" * 16000 * 2 * 4)
     return output.getvalue()
+
+
+def assert_timed_transcript(transcript: dict) -> None:
+    """Check the actual output from the locked public speech samples."""
+    segments = transcript["segments"]
+    assert transcript["text"].strip() and transcript["timestamps_ms"] and segments, transcript
+    assert not re.search(r"[，,。；;、]\s*[，,。；;、！？!?]|(?<!\.)\.\.(?!\.)", transcript["text"])
+    assert "".join(transcript["text"].split()) == "".join(
+        "".join(segment["text"].split()) for segment in segments
+    )
+    last_end = 0
+    limit = transcript["duration_seconds"] * 1000 + 100
+    for segment in segments:
+        text = segment["text"].strip()
+        assert any(not c.isspace() and not unicodedata.category(c).startswith("P") for c in text), segment
+        assert not re.match(r"^[，,。！？!?、；;：:]|^\.(?![.\d])", text), segment
+        start, end = segment["start_ms"], segment["end_ms"]
+        assert last_end <= start <= end <= limit, segment
+        stamps = segment["timestamps_ms"]
+        assert stamps and stamps == sorted(stamps), segment
+        assert all(start <= a <= b <= end for a, b in stamps), segment
+        last_end = end
+    assert {segment["speaker_id"] for segment in segments} == {
+        speaker["speaker_id"] for speaker in transcript["speakers"]
+    }
 
 
 def multipart(files: dict[str, bytes], fields: dict) -> tuple[bytes, str]:
@@ -199,16 +226,19 @@ def main():
             report["identification"] = identity
             report["checks"].append("one_to_many_identification")
             transcript = request("/v1/transcriptions", {"file": conversation}, {"speaker_count": 2, "identify_speakers": "true"})
-            assert transcript["text"].strip() and transcript["timestamps_ms"] and transcript["segments"], transcript
+            assert_timed_transcript(transcript)
             assert len(transcript["speakers"]) == 2, transcript
-            assert all(0 <= segment["start_ms"] <= segment["end_ms"] <= transcript["duration_seconds"] * 1000 + 100 for segment in transcript["segments"])
             assert {speaker["voiceprint"]["speaker_id"] for speaker in transcript["speakers"]} == {"alice", "bob"}, transcript
             report["transcription"] = transcript
             report["checks"].extend(["asr_with_timestamps", "two_speaker_diarization_known_count", "transcription_identity_mapping"])
             automatic = request("/v1/transcriptions", {"file": reference})
-            assert automatic["text"].strip(), automatic
+            assert_timed_transcript(automatic)
             report["automatic_speaker_count"] = len(automatic["speakers"])
             report["checks"].append("automatic_count_after_explicit_count")
+            longer = root / "vad" / "example" / "vad_example.wav"
+            lecture = request("/v1/transcriptions", {"file": longer.read_bytes()})
+            assert_timed_transcript(lecture)
+            report["checks"].append("readable_timed_text_on_short_and_long_speech")
             silence = silent_wav()
             quiet = request("/v1/transcriptions", {"file": silence})
             assert not quiet["text"] and not quiet["segments"], quiet
@@ -222,7 +252,8 @@ def main():
             request(f"/v1/tasks/{task_id}/result", expected=410)
             completed = deliveries[0][1]
             assert completed["task_id"] == task_id
-            assert completed["event"] == "task.succeeded" and completed["result"]["text"].strip()
+            assert completed["event"] == "task.succeeded"
+            assert_timed_transcript(completed["result"])
 
             receipt = request("/v1/tasks", {"file": b"invalid audio"}, {"callback_url": callback_origin + "/failed"}, expected=202)
             task_id = receipt["task_id"]
@@ -235,7 +266,8 @@ def main():
             assert wait_for_callback(task_id, "failed")["result_available"]
             result_path = f"/v1/tasks/{task_id}/result"
             fallback = request(result_path)
-            assert fallback["event"] == "task.succeeded" and fallback["result"]["text"].strip()
+            assert fallback["event"] == "task.succeeded"
+            assert_timed_transcript(fallback["result"])
             request(result_path, expected=409)
             for _ in range(2):
                 confirmed = request(f"/v1/tasks/{task_id}/ack", json_body={"event_id": fallback["event_id"]})
