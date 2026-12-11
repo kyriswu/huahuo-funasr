@@ -21,7 +21,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.audio import AudioClip, AudioError, AudioTooLarge, decode_audio
 from app.callbacks import CallbackTarget, parse_callback_target
-from app.cpu_resources import cpu_quota_stat, cpu_throttle_counters
+from app.cpu_resources import cpu_counters, cpu_quota_stat
 from app.engine import SpeechEngine
 from app.gpu_resources import CPU_SAMPLE_SECONDS, CpuPressure, gpu_workers_that_fit, plan_gpu_inference
 from app.metrics import Metrics
@@ -234,15 +234,17 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
                 stats = await run_in_threadpool(cpu_quota_stat) if gpu_plan and ceiling > 1 else None
                 if stats is None:
                     return
-                pressure = CpuPressure()
+                path, capacity = stats
+                pressure = CpuPressure(capacity)
                 while state.ready_engines:
                     await sleep(CPU_SAMPLE_SECONDS)
-                    sample = await run_in_threadpool(cpu_throttle_counters, stats)
+                    sample = await run_in_threadpool(cpu_counters, path)
                     if not state.ready_engines:
                         return
+                    now = time.monotonic()
                     busy = state.active_engines > 0
-                    demand = busy and time.monotonic() - state.last_rejection <= 2 * CPU_SAMPLE_SECONDS
-                    direction = pressure.step(sample, busy, demand)
+                    demand = busy and now - state.last_rejection <= 2 * CPU_SAMPLE_SECONDS
+                    direction = pressure.step(sample, now, busy, demand)
                     limit = max(1, min(ceiling, state.admission_limit + direction))
                     if limit > state.ready_engines and not await load_one():
                         ceiling = state.ready_engines

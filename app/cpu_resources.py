@@ -62,31 +62,44 @@ def _cpu_quota(directory: Path, unified: bool) -> float | None:
     return quota / period if quota > 0 and period > 0 else None
 
 
-def cpu_quota_stat() -> Path | None:
-    """Use the counters of the tightest visible CPU quota."""
-    limits = []
-    for directory, unified in _cgroup_paths("cpu"):
-        quota = _cpu_quota(directory, unified)
-        if quota is not None:
-            limits.append((quota, directory / "cpu.stat"))
-    return min(limits, key=lambda item: item[0])[1] if limits else None
+def cpu_quota_stat() -> tuple[Path, float] | None:
+    """Return the tightest visible cgroup and its effective CPU capacity."""
+    limits = [
+        (_cpu_quota(directory, unified) or float("inf"), directory / "cpu.stat")
+        for directory, unified in _cgroup_paths("cpu")
+    ]
+    if not limits:
+        return None
+    quota, stat = min(limits, key=lambda item: item[0])
+    return stat, min(quota, _cpu_affinity())
 
 
-def cpu_throttle_counters(path: Path) -> tuple[int, int] | None:
+def cpu_counters(path: Path) -> tuple[int, int, float | None] | None:
     counters = dict(line.split() for line in _read_text(path).splitlines() if len(line.split()) == 2)
     try:
-        return int(counters["nr_periods"]), int(counters["nr_throttled"])
+        periods, throttled = int(counters["nr_periods"]), int(counters["nr_throttled"])
     except (KeyError, ValueError):
         return None
+    try:
+        usage = int(counters["usage_usec"]) / 1e6 if "usage_usec" in counters else (
+            int(_read_text(path.with_name("cpuacct.usage"))) / 1e9
+        )
+    except ValueError:
+        usage = None
+    return periods, throttled, usage
 
 
-def available_cpu_threads() -> int:
-    """Bound inference threads by CPU affinity and the visible cgroup hierarchy."""
+def _cpu_affinity() -> int:
     try:
         affinity = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         affinity = os.cpu_count()
-    threads = affinity or 1
+    return affinity or 1
+
+
+def available_cpu_threads() -> int:
+    """Bound inference threads by CPU affinity and the visible cgroup hierarchy."""
+    threads = _cpu_affinity()
 
     for directory, unified in _cgroup_paths("cpu"):
         quota = _cpu_quota(directory, unified)

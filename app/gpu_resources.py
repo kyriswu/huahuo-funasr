@@ -18,20 +18,29 @@ class GpuPlan:
 
 class CpuPressure:
     """Change admission after two consecutive windows agree."""
-    def __init__(self):
-        self.previous: tuple[int, int] | None = None
+    def __init__(self, capacity: float):
+        self.capacity = capacity
+        self.previous: tuple[int, int, float | None] | None = None
+        self.previous_time = 0.0
         self.direction = 0
 
-    def step(self, current: tuple[int, int] | None, busy: bool, demand: bool) -> int:
+    def step(self, current: tuple[int, int, float | None] | None, now: float, busy: bool, demand: bool) -> int:
         previous, self.previous = self.previous, current
+        elapsed, self.previous_time = now - self.previous_time, now
         direction = 0
-        if previous is not None and current is not None:
+        if previous is not None and current is not None and elapsed > 0:
             periods = current[0] - previous[0]
             throttled = current[1] - previous[1]
-            if periods > 0 and 0 <= throttled <= periods:
-                if busy and throttled / periods >= 0.25:
-                    direction = -1
-                elif demand and throttled / periods <= 0.05:
+            quota_pressure = throttled / periods if periods > 0 and throttled >= 0 else None
+            usage = None
+            if previous[2] is not None and current[2] is not None and current[2] >= previous[2]:
+                usage = (current[2] - previous[2]) / (elapsed * self.capacity)
+            high_usage = usage is not None and usage >= 0.90
+            high_throttle = quota_pressure is not None and quota_pressure >= 0.25
+            if busy and (high_usage or high_throttle):
+                direction = -1
+            elif demand and (usage is not None or quota_pressure is not None):
+                if (usage is None or usage <= 0.75) and (quota_pressure is None or quota_pressure <= 0.05):
                     direction = 1
         if direction and direction == self.direction:
             self.direction = 0

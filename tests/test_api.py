@@ -204,22 +204,28 @@ def test_gpu_keeps_ready_capacity_if_memory_drops_while_loading(tmp_path, audio_
     assert attempts == [4]
 
 
-def test_cpu_pressure_changes_gpu_admission_without_interruption(tmp_path, audio_bytes, monkeypatch):
+@pytest.mark.parametrize("signal", ["throttling", "usage"])
+def test_cpu_pressure_changes_gpu_admission_without_interruption(tmp_path, audio_bytes, monkeypatch, signal):
     gib = 2**30
     monkeypatch.setattr("app.gpu_resources.available_cpu_threads", lambda: 4)
     monkeypatch.setattr("app.gpu_resources.available_memory_bytes", lambda: 15 * gib)
     monkeypatch.setattr("app.gpu_resources.read_gpu_memory", lambda _: (21 * gib, 22 * gib, 0))
-    monkeypatch.setattr("app.main.cpu_quota_stat", lambda: tmp_path / "cpu.stat")
+    monkeypatch.setattr("app.main.cpu_quota_stat", lambda: (tmp_path / "cpu.stat", 4))
     monkeypatch.setattr("app.main.CPU_SAMPLE_SECONDS", 0.06)
     pressured = threading.Event()
     periods = throttled = 0
+    usage = 0.0
+    previous = time.monotonic()
     engines = []
 
     def sample(_):
-        nonlocal periods, throttled
+        nonlocal periods, throttled, usage, previous
+        now = time.monotonic()
         periods += 100
-        throttled += 50 if pressured.is_set() else 0
-        return periods, throttled
+        throttled += 50 if signal == "throttling" and pressured.is_set() else 0
+        usage += (now - previous) * (4 if pressured.is_set() else 1)
+        previous = now
+        return periods, throttled, usage if signal == "usage" else None
 
     def make_engine(settings):
         engine = FakeEngine(settings)
@@ -230,7 +236,7 @@ def test_cpu_pressure_changes_gpu_admission_without_interruption(tmp_path, audio
     def submit(client):
         return client.post("/v1/tasks", files={"file": ("long.wav", audio_bytes)})
 
-    monkeypatch.setattr("app.main.cpu_throttle_counters", sample)
+    monkeypatch.setattr("app.main.cpu_counters", sample)
     settings = Settings(data_dir=tmp_path, gpu_workers=3)
     with TestClient(create_app(settings, make_engine)) as client:
         active = []
