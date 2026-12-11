@@ -1,7 +1,6 @@
 from contextlib import nullcontext
 import copy
 import logging
-import re
 import time
 
 import numpy as np
@@ -10,10 +9,10 @@ from app.audio import AudioClip, AudioError, SAMPLE_RATE
 from app.checkpoints import mapped_checkpoints
 from app.model_files import verify_models
 from app.settings import Settings
+from app.transcript import transcript_parts
 from app.voiceprints import match_voiceprint, normalize
 
 logger = logging.getLogger(__name__)
-SENSEVOICE_TAG = re.compile(r"<\|[^|]*\|>")
 
 
 class SpeechEngine:
@@ -103,10 +102,12 @@ class SpeechEngine:
                 preset_spk_num=speaker_count,
                 return_spk_res=True, return_spk_center=records is not None,
                 sentence_timestamp=True, output_timestamp=True, language="zh", use_itn=True,
+                return_raw_text=True,
             )
         raw = results[0] if results else {}
         centers = raw.get("spk_embedding_center")
-        speaker_ids = sorted({int(segment["spk"]) for segment in raw.get("sentence_info", []) if "spk" in segment})
+        text, parts = transcript_parts(raw)
+        speaker_ids = sorted({int(part.speaker) for part in parts if part.speaker is not None})
         speakers = []
         for index in speaker_ids:
             speaker = {"speaker_id": f"speaker_{index}"}
@@ -115,18 +116,15 @@ class SpeechEngine:
                     raise RuntimeError("FunASR returned speaker labels without matching embeddings")
                 speaker["voiceprint"] = match_voiceprint(centers[index], records, threshold)
             speakers.append(speaker)
-        segments = []
-        for item in raw.get("sentence_info", []):
-            index = item.get("spk")
-            segments.append({
-                "start_ms": int(item["start"]), "end_ms": int(item["end"]),
-                "text": SENSEVOICE_TAG.sub("", item.get("text", item.get("sentence", ""))).strip(),
-                "speaker_id": f"speaker_{int(index)}" if index is not None else None,
-                "timestamps_ms": [[int(a), int(b)] for a, b in item.get("timestamp", [])],
-            })
+        segments = [{
+            "start_ms": int(part.start), "end_ms": int(part.end),
+            "text": part.text,
+            "speaker_id": f"speaker_{int(part.speaker)}" if part.speaker is not None else None,
+            "timestamps_ms": [[int(a), int(b)] for a, b in part.stamps],
+        } for part in parts]
         elapsed = time.perf_counter() - started
         return {
-            "text": SENSEVOICE_TAG.sub("", raw.get("text", "")).strip(), "language": "zh",
+            "text": text, "language": "zh",
             "duration_seconds": round(clip.duration_seconds, 3),
             "processing_seconds": round(elapsed, 3),
             "timestamps_ms": [[int(a), int(b)] for a, b in raw.get("timestamp", [])],

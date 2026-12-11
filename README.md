@@ -114,6 +114,10 @@ curl --fail-with-body http://127.0.0.1:8000/v1/transcriptions \
 
 已知人数可增加 `-F speaker_count=2`。响应包含 `text`、`timestamps_ms`、`segments` 和 `speakers`。音频位置以毫秒计，`duration_seconds` 和 `processing_seconds` 以秒计。
 
+分段优先保留 SenseVoiceSmall 自带的标点，只在缺少标点的位置采用 CT-Transformer 的建议。确认同一说话人的分段切开了原文中的连续数字时，会合并这两段并保留字词时间戳。同一说话人停顿很短的连续短句也可能合并，相邻的独立数字保留原有分段。
+
+数字沿用模型首次转写的结果，保留中文或阿拉伯数字的原有写法。服务不对数字单独复听或按上下文猜测数值。
+
 注册声纹，建议使用 10–30 秒干净的单人音频。至少需要 3 秒被 VAD 检出的有效语音：
 
 ```bash
@@ -277,7 +281,7 @@ docker build --platform linux/amd64 --build-arg BUILD_PROFILE=cpu --target test 
 docker run --rm --network none funasr-eci:test
 ```
 
-以下命令在断网环境用公开示例音频验收 CPU 版，覆盖双说话人转写、正反声纹核验、身份映射、静音处理、本机 HTTP 签名回调、按任务 ID 查询并确认，以及重启后的声纹持久化。
+以下命令在断网环境用公开示例音频验收 CPU 版。短语音、双人对话和长录音均检查标点、分段文字及时间戳。脚本也验证声纹身份匹配、静音处理、HTTP 签名回调、结果确认及重启后的声纹持久化。
 
 ```bash
 docker run --rm --platform linux/amd64 --network none \
