@@ -47,7 +47,6 @@ def client(tmp_path):
 def callback_client(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("DEVICE", "cuda:0")
-    monkeypatch.setenv("GPU_WORKERS", "1")
     monkeypatch.setenv("CALLBACK_ALLOWED_ORIGINS", "https://receiver.example")
     monkeypatch.setenv("CALLBACK_SECRET", "callback-test-secret")
     with TestClient(create_app(engine_factory=FakeEngine)) as instance:
@@ -144,64 +143,6 @@ def wait_for_capacity(client, expected):
             return
         time.sleep(0.01)
     pytest.fail(f"Inference did not reach ready capacity {expected}")
-
-
-def test_gpu_automatically_runs_independent_async_tasks(tmp_path, audio_bytes, monkeypatch):
-    monkeypatch.setenv("DEVICE", "cuda:0")
-    monkeypatch.delenv("GPU_WORKERS", raising=False)
-    monkeypatch.delenv("CPU_THREADS", raising=False)
-    monkeypatch.setenv("DATA_DIR", str(tmp_path))
-    monkeypatch.setattr("app.gpu_resources.available_cpu_threads", lambda: 6)
-    monkeypatch.setattr("app.gpu_resources.available_memory_bytes", lambda: 15 * 2**30)
-    monkeypatch.setattr("app.gpu_resources.read_gpu_memory", lambda _: (15 * 2**30, 16 * 2**30, 0))
-    engines = []
-
-    def make_engine(settings):
-        assert settings.cpu_threads == 2
-        engine = FakeEngine(settings)
-        engine.block = True
-        engines.append(engine)
-        return engine
-
-    with TestClient(create_app(engine_factory=make_engine)) as client:
-        try:
-            wait_for_capacity(client, 3)
-            for index, engine in enumerate(engines, start=1):
-                submission = client.post("/v1/tasks", files={"file": ("sample.wav", audio_bytes)},
-                                         data={"speaker_count": index})
-                assert submission.status_code == 202
-                assert engine.entered.wait(5)
-                assert engine.counts == [index]
-            full = client.post("/v1/tasks", files={"file": ("sample.wav", audio_bytes)})
-            assert full.status_code == 429
-        finally:
-            for engine in engines:
-                engine.unblock.set()
-
-
-def test_gpu_keeps_ready_capacity_if_memory_drops_while_loading(tmp_path, audio_bytes, monkeypatch, caplog):
-    gib = 2**30
-    snapshots = iter([(21 * gib, 22 * gib, 0), (4 * gib, 22 * gib, 3 * gib)])
-    monkeypatch.setattr("app.gpu_resources.available_cpu_threads", lambda: 8)
-    monkeypatch.setattr("app.gpu_resources.available_memory_bytes", lambda: 15 * gib)
-    monkeypatch.setattr("app.gpu_resources.read_gpu_memory", lambda _: next(snapshots))
-    attempts = []
-
-    def make_engine(settings):
-        attempts.append(settings.inference_workers)
-        return FakeEngine(settings)
-
-    settings = Settings(data_dir=tmp_path, gpu_workers=None)
-    with TestClient(create_app(settings, make_engine)) as client:
-        deadline = time.monotonic() + 5
-        while "CUDA memory limits worker pool to 1 ready workers" not in caplog.text:
-            if time.monotonic() > deadline:
-                pytest.fail("GPU pool did not stop loading after the available memory dropped")
-            time.sleep(0.01)
-        assert client.get("/readyz").json()["max_concurrency"] == 1
-        response = client.post("/v1/transcriptions", files={"file": ("a.wav", audio_bytes)})
-        assert response.status_code == 200
-    assert attempts == [4]
 
 
 def test_cpu_accepts_and_delivers_before_remaining_engines_load(tmp_path, audio_bytes, monkeypatch):

@@ -2,7 +2,6 @@ import os
 
 import pytest
 
-from app.gpu_resources import plan_gpu_inference
 from app.settings import Settings
 
 
@@ -156,49 +155,6 @@ def test_default_transcription_limits_support_six_hour_recordings(monkeypatch):
     for settings in (Settings(), Settings.from_env()):
         assert settings.max_audio_seconds == 21600
         assert settings.max_upload_mb * 1024 * 1024 >= 21600 * 16000 * 2 + 44
-
-
-def test_gpu_worker_count_is_automatic_by_default_and_accepts_an_explicit_limit(monkeypatch):
-    monkeypatch.setenv("DEVICE", "cuda:0")
-    monkeypatch.delenv("GPU_WORKERS", raising=False)
-    assert Settings.from_env().gpu_workers is None
-
-    monkeypatch.setenv("GPU_WORKERS", "auto")
-    assert Settings.from_env().gpu_workers is None
-    monkeypatch.setenv("GPU_WORKERS", "2")
-    assert Settings.from_env().gpu_workers == 2
-
-
-@pytest.mark.parametrize(("free", "total", "cores", "host", "limit", "expected"), [
-    (8, 8, 4, 15, None, 1),
-    (15, 16, 6, 24, None, 3),
-    (16, 16, 8, 24, None, 4),
-    (21, 22, 8, 15, None, 4),
-    (21, 22, 4, 15, None, 2),
-    (21, 22, 1, 15, None, 1),
-    (21, 22, 8, 9, None, 2),
-    (21, 22, 8, 15, 2, 2),
-    (0, 8, 4, 15, None, 1),
-])
-def test_gpu_worker_budget_combines_cuda_memory_and_container_resources(free, total, cores, host, limit, expected, monkeypatch):
-    gib = 2**30
-    monkeypatch.setattr("app.gpu_resources.read_gpu_memory", lambda _: (free * gib, total * gib, 0))
-    monkeypatch.setattr("app.gpu_resources.available_cpu_threads", lambda: cores)
-    monkeypatch.setattr("app.gpu_resources.available_memory_bytes", lambda: host * gib)
-    settings = plan_gpu_inference(Settings(gpu_workers=limit, auto_gpu_threads=True))
-    assert settings.inference_workers == expected
-    assert settings.cpu_threads == min(4, cores // expected)
-
-
-def test_cuda_memory_query_failure_keeps_single_worker(monkeypatch):
-    monkeypatch.setattr("app.gpu_resources.available_cpu_threads", lambda: 4)
-    monkeypatch.setattr("app.gpu_resources.available_memory_bytes", lambda: 15 * 2**30)
-
-    def unavailable(device):
-        raise RuntimeError("CUDA memory telemetry is unavailable")
-
-    monkeypatch.setattr("app.gpu_resources.read_gpu_memory", unavailable)
-    assert plan_gpu_inference(Settings(gpu_workers=None)).inference_workers == 1
 
 
 def test_deployment_can_lower_the_duration_limit(monkeypatch):

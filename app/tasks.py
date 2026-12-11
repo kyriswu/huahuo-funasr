@@ -84,7 +84,7 @@ class TaskManager:
         self._process_audio = process_audio
         self._release_engine = release_engine
         self._sender = callback_sender or send_callback
-        self._executor = ThreadPoolExecutor(max_workers=settings.inference_workers, thread_name_prefix="funasr-task")
+        self._executor = ThreadPoolExecutor(max_workers=settings.cpu_workers, thread_name_prefix="funasr-task")
         self._lock = Lock()
         self._tasks: dict[str, Task] = {}
         self._keys: dict[str, str] = {}
