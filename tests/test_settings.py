@@ -2,6 +2,7 @@ import os
 
 import pytest
 
+from app.cpu_resources import cpu_counters
 from app.gpu_resources import plan_gpu_inference
 from app.settings import Settings
 
@@ -79,6 +80,12 @@ def test_cpu_threads_read_v1_cpu_controller(cpu_cgroup_files):
     (group / "cpu.cfs_period_us").write_text("100000\n")
     settings = Settings.from_env()
     assert (settings.cpu_workers, settings.cpu_threads) == (2, 4)
+
+
+def test_cpu_pressure_reads_usage_without_throttle_counters(tmp_path):
+    stat = tmp_path / "cpu.stat"
+    stat.write_text("usage_usec 1234567\nuser_usec 1000000\nsystem_usec 234567\n")
+    assert cpu_counters(stat) == (None, None, 1.234567)
 
 
 def test_unlimited_or_missing_cgroup_uses_visible_cpus(cpu_cgroup_files, monkeypatch):
@@ -169,25 +176,26 @@ def test_gpu_worker_count_is_automatic_by_default_and_accepts_an_explicit_limit(
     assert Settings.from_env().gpu_workers == 2
 
 
-@pytest.mark.parametrize(("free", "total", "cores", "host", "limit", "expected"), [
-    (8, 8, 4, 15, None, 1),
-    (15, 16, 6, 24, None, 3),
-    (16, 16, 8, 24, None, 4),
-    (21, 22, 8, 15, None, 4),
-    (21, 22, 4, 15, None, 2),
-    (21, 22, 1, 15, None, 1),
-    (21, 22, 8, 9, None, 2),
-    (21, 22, 8, 15, 2, 2),
-    (0, 8, 4, 15, None, 1),
+@pytest.mark.parametrize(("free", "total", "cores", "host", "limit", "ceiling", "initial"), [
+    (8, 8, 4, 15, None, 1, 1),
+    (15, 16, 6, 24, None, 3, 3),
+    (16, 16, 8, 24, None, 3, 3),
+    (21, 22, 8, 15, None, 4, 4),
+    (21, 22, 4, 15, None, 4, 2),
+    (21, 22, 1, 15, None, 4, 1),
+    (21, 22, 8, 9, None, 2, 2),
+    (21, 22, 8, 15, 2, 2, 2),
+    (0, 8, 4, 15, None, 1, 1),
 ])
-def test_gpu_worker_budget_combines_cuda_memory_and_container_resources(free, total, cores, host, limit, expected, monkeypatch):
+def test_gpu_ceiling_and_starting_cpu_budget(free, total, cores, host, limit, ceiling, initial, monkeypatch):
     gib = 2**30
     monkeypatch.setattr("app.gpu_resources.read_gpu_memory", lambda _: (free * gib, total * gib, 0))
     monkeypatch.setattr("app.gpu_resources.available_cpu_threads", lambda: cores)
     monkeypatch.setattr("app.gpu_resources.available_memory_bytes", lambda: host * gib)
-    settings = plan_gpu_inference(Settings(gpu_workers=limit, auto_gpu_threads=True))
-    assert settings.inference_workers == expected
-    assert settings.cpu_threads == min(4, cores // expected)
+    plan = plan_gpu_inference(Settings(gpu_workers=limit, auto_gpu_threads=True))
+    assert plan.settings.inference_workers == ceiling
+    assert plan.initial_workers == initial
+    assert plan.settings.cpu_threads == min(4, cores // initial)
 
 
 def test_cuda_memory_query_failure_keeps_single_worker(monkeypatch):
@@ -198,7 +206,7 @@ def test_cuda_memory_query_failure_keeps_single_worker(monkeypatch):
         raise RuntimeError("CUDA memory telemetry is unavailable")
 
     monkeypatch.setattr("app.gpu_resources.read_gpu_memory", unavailable)
-    assert plan_gpu_inference(Settings(gpu_workers=None)).inference_workers == 1
+    assert plan_gpu_inference(Settings(gpu_workers=None)).settings.inference_workers == 1
 
 
 def test_deployment_can_lower_the_duration_limit(monkeypatch):

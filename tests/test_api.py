@@ -204,6 +204,75 @@ def test_gpu_keeps_ready_capacity_if_memory_drops_while_loading(tmp_path, audio_
     assert attempts == [4]
 
 
+@pytest.mark.parametrize("signal", ["throttling", "usage"])
+def test_cpu_pressure_changes_gpu_admission_without_interruption(tmp_path, audio_bytes, monkeypatch, signal):
+    gib = 2**30
+    monkeypatch.setattr("app.gpu_resources.available_cpu_threads", lambda: 4)
+    monkeypatch.setattr("app.gpu_resources.available_memory_bytes", lambda: 15 * gib)
+    monkeypatch.setattr("app.gpu_resources.read_gpu_memory", lambda _: (21 * gib, 22 * gib, 0))
+    monkeypatch.setattr("app.main.cpu_quota_stat", lambda: (tmp_path / "cpu.stat", 4))
+    monkeypatch.setattr("app.main.CPU_SAMPLE_SECONDS", 0.06)
+    pressured = threading.Event()
+    periods = throttled = 0
+    usage = 0.0
+    previous = time.monotonic()
+    engines = []
+
+    def sample(_):
+        nonlocal periods, throttled, usage, previous
+        now = time.monotonic()
+        periods += 100
+        throttled += 50 if signal == "throttling" and pressured.is_set() else 0
+        usage += (now - previous) * (4 if pressured.is_set() else 1)
+        previous = now
+        if signal == "usage":
+            return None, None, usage
+        return periods, throttled, None
+
+    def make_engine(settings):
+        engine = FakeEngine(settings)
+        engine.block = True
+        engines.append(engine)
+        return engine
+
+    def submit(client):
+        return client.post("/v1/tasks", files={"file": ("long.wav", audio_bytes)})
+
+    monkeypatch.setattr("app.main.cpu_counters", sample)
+    settings = Settings(data_dir=tmp_path, gpu_workers=3)
+    with TestClient(create_app(settings, make_engine)) as client:
+        active = []
+        try:
+            wait_for_capacity(client, 2)
+            for _ in range(2):
+                receipt = submit(client)
+                assert receipt.status_code == 202
+                active.append(receipt.json()["task_id"])
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                receipt = submit(client)
+                if receipt.status_code == 202:
+                    active.append(receipt.json()["task_id"])
+                    break
+                assert receipt.status_code == 429
+                time.sleep(0.02)
+            assert len(active) == 3
+            wait_for_capacity(client, 3)
+            pressured.set()
+            wait_for_capacity(client, 1)
+            assert submit(client).status_code == 429
+            assert len(engines) == 3
+            for task in active:
+                assert client.get(f"/v1/tasks/{task}").json()["status"] == "running"
+        finally:
+            for engine in engines:
+                engine.unblock.set()
+        deadline = time.monotonic() + 5
+        while any(client.get(f"/v1/tasks/{task}").json()["status"] != "succeeded" for task in active):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+
 def test_cpu_accepts_and_delivers_before_remaining_engines_load(tmp_path, audio_bytes, monkeypatch):
     loaded = []
     loading_second, loading_third = threading.Event(), threading.Event()
