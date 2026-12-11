@@ -244,6 +244,8 @@ python3 -m venv .venv-deploy
 
 镜像内的 Docker HEALTHCHECK 主要用于本机。ECI/ACK 使用示例中的 `/healthz` 和 `/readyz`。首次启动给模型校验和加载预留时间，长音频提交需要客户端与网关允许相应的请求体大小和上传耗时。
 
+GPU 容器按分配到的 CUDA 设备查询空闲显存，留出余量后四舍五入估算并发，至少启动一路。新增模型前复查显存，容器的内存限制和每路约 2 个 vCPU 的预算也计入上限。每路在同一个服务进程内运行，实际就绪路数以 `/readyz` 为准。
+
 ## 参数
 
 | 环境变量 | 默认值 | 说明 |
@@ -251,8 +253,10 @@ python3 -m venv .venv-deploy
 | `DEVICE` | CPU 镜像为 `cpu`，GPU 镜像为 `cuda:0` | 决定模型使用的设备 |
 | `API_TOKEN` | 空 | 非空时 `/v1/*` 要求 Bearer token；探针不鉴权 |
 | `DATA_DIR` | `/data` | 声纹目录的父目录 |
-| `CPU_THREADS` | CPU 镜像为 `auto`，GPU 镜像为 `4` | 每路推理和聚类的 CPU 线程数。CPU 用 `auto` 时每路最多 4 个线程，也可指定正整数 |
-| `CPU_WORKERS` | CPU 镜像为 `auto`，GPU 镜像为 `1` | 同时推理的路数。CPU 的 `auto` 根据核数和内存计算，正整数可覆盖自动路数 |
+| `CPU_THREADS` | `auto` | 按推理路数分配 CPU 线程，每路最多 4 个，也可指定正整数 |
+| `CPU_WORKERS` | CPU 镜像为 `auto` | CPU 同时推理的路数。`auto` 根据核数和内存计算，正整数可覆盖自动路数 |
+| `GPU_WORKERS` | GPU 镜像为 `auto` | 启动时根据当前设备的空闲显存估算路数。正整数可设上限，每路独立加载模型，`/readyz` 返回已就绪的路数 |
+| `GPU_WORKER_MEMORY_MIB` | `4096` | 每路推理的显存估算。修改前用同规格 GPU 和最长录音测量显存峰值 |
 | `METRICS_PORT` | 空 | 独立的 Prometheus 抓取端口，ASK 验证使用 `9464` |
 | `MODEL_CHECKPOINT_MMAP` | `0` | `0` 为常规加载，`1` 为实验模式，对兼容 ZIP 格式的 ASR 和标点权重启用内存映射 |
 | `BATCH_SIZE_S` | `120` | Nano 每次识别一个 VAD 区间，单区间上限为该值与 30 秒的较小值 |
