@@ -1,0 +1,101 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import numpy as np
+import pytest
+
+from app.audio import AudioClip
+from app import noise_review as review
+from app.settings import Settings
+
+
+def fixture_chunks(lengths):
+    chunks = []
+    start = 0
+    for duration in lengths:
+        end = start + duration
+        chunks.append((start, end, {"text": "测试背景声音", "ctc_text": "", "timestamps": []}))
+        start = end
+    return chunks, AudioClip(np.zeros(start * 16, dtype=np.float32))
+
+
+def test_ctc_agreement_protects_short_supported_speech_and_missing_alignment():
+    assert not review.suspected_noise({"text": "嗯，到时候。", "ctc_text": "到"})
+    assert not review.suspected_noise({"text": "测试背景声音"})
+    assert not review.suspected_noise({"text": "测试背景声音", "ctc_text": "",
+                                       "timestamp_alignment_failure": {"reason": "no_frames"}})
+    assert not review.suspected_noise({"text": "声音", "ctc_text": ""})
+    assert review.suspected_noise({"text": "测试背景声音", "ctc_text": ""})
+
+
+@pytest.mark.parametrize(("lengths", "admitted"), [([700] * 263, 256), ([30_000] * 32, 30)])
+def test_review_limits_calls_and_keeps_original_unprocessed_chunks(lengths, admitted):
+    chunks, clip = fixture_chunks(lengths)
+    calls = []
+
+    def no_speech(samples, check):
+        calls.append(len(samples))
+        return False
+
+    output = review.NoiseReviewer(no_speech).review(chunks, clip, first_pass_s=0)
+    assert len(calls) == admitted
+    assert all(new is old for new, old in zip(output, chunks[admitted:], strict=True))
+
+
+def test_speech_keeps_original_chunk_including_timing_and_alignment():
+    chunks, clip = fixture_chunks([800, 900])
+    decisions = iter([False, True])
+    reviewer = review.NoiseReviewer(lambda samples, check: next(decisions))
+    result = reviewer.review(chunks, clip, first_pass_s=0)
+    assert len(result) == 1
+    assert result[0] is chunks[1]
+
+
+def test_expired_call_drains_before_return_and_next_task_can_review(monkeypatch):
+    chunks, clip = fixture_chunks([900, 900])
+    entered, release = Event(), Event()
+    clock = [0]
+    monkeypatch.setattr(review, "monotonic", lambda: clock[0])
+
+    def no_speech(samples, check):
+        entered.set()
+        assert release.wait(3)
+        return False
+
+    reviewer = review.NoiseReviewer(no_speech)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        out = executor.submit(reviewer.review, chunks, clip, first_pass_s=0)
+        try:
+            assert entered.wait(2)
+            clock[0] = 15.2
+            assert not out.done()
+            assert reviewer.review(chunks, clip, first_pass_s=0) is chunks
+        finally:
+            release.set()
+        assert out.result(timeout=2) is chunks
+    assert reviewer.review(chunks, clip, first_pass_s=0) == []
+
+
+def test_review_error_keeps_first_result_and_other_candidates_can_continue():
+    chunks, clip = fixture_chunks([900, 900])
+    calls = iter([True, False])
+
+    def no_speech(samples, check):
+        if next(calls):
+            raise RuntimeError("internal error")
+        return False
+
+    result = review.NoiseReviewer(no_speech).review(chunks, clip, first_pass_s=0)
+    assert len(result) == 1
+    assert result[0] is chunks[0]
+
+
+def test_noise_review_is_opt_in_and_gpu_only(monkeypatch):
+    monkeypatch.delenv("NOISE_REVIEW", raising=False)
+    monkeypatch.setenv("DEVICE", "cuda:0")
+    assert Settings.from_env().noise_review is False
+    monkeypatch.setenv("NOISE_REVIEW", "1")
+    assert Settings.from_env().noise_review is True
+    monkeypatch.setenv("DEVICE", "cpu")
+    with pytest.raises(ValueError, match="requires CUDA"):
+        Settings.from_env()

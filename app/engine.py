@@ -9,6 +9,7 @@ import numpy as np
 from app.audio import AudioClip, AudioError, SAMPLE_RATE
 from app.checkpoints import mapped_checkpoints
 from app.model_files import verify_models
+from app.noise_review import load_noise_reviewer
 from app.settings import Settings
 from app.transcript import transcript_parts
 from app.voiceprints import match_voiceprint, normalize
@@ -17,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 
 class SpeechEngine:
+    noise_reviewer = None
+
     def __init__(self, settings: Settings, *, verified_models: tuple[dict, str] | None = None):
         # Keep model imports in initialization so API tests need no model dependencies.
         import torch
@@ -36,8 +39,11 @@ class SpeechEngine:
         if verified_models is None:
             verified_models = verify_models(settings.model_root, settings.model_lock)
         self.lock, self.model_id = verified_models
-        if torch.get_num_threads() != settings.cpu_threads:
-            torch.set_num_threads(settings.cpu_threads)
+        # Silero's package initializer changes PyTorch's thread count.
+        # Load it before applying the engine's configured thread budget.
+        if settings.noise_review:
+            self.noise_reviewer = load_noise_reviewer()
+        self._apply_cpu_threads()
         checkpoint_loading = mapped_checkpoints(settings.model_root) if settings.model_checkpoint_mmap else nullcontext()
         with checkpoint_loading:
             self.pipeline = AutoModel(
@@ -60,6 +66,10 @@ class SpeechEngine:
                 raise RuntimeError(f"{name} unexpectedly loaded on {actual}")
         logger.info("Configured %d CPU inference threads for %s", settings.cpu_threads, settings.device)
         logger.info("Nano, VAD and speaker models loaded from verified local files")
+
+    def _apply_cpu_threads(self):
+        if self.torch.get_num_threads() != self.settings.cpu_threads:
+            self.torch.set_num_threads(self.settings.cpu_threads)
 
     def _speech_intervals(self, clip: AudioClip):
         vad = self.pipeline.inference(
@@ -97,6 +107,20 @@ class SpeechEngine:
                 weights.append(samples.size)
             return normalize(np.average(vectors, axis=0, weights=weights)), speech_seconds
 
+    def _recognize(self, samples):
+        pipe = self.pipeline
+        results = pipe.inference(
+            self.torch.from_numpy(samples), model=pipe.model, kwargs=dict(pipe.kwargs),
+            fs=SAMPLE_RATE, batch_size=1, language="zh", itn=True,
+            output_timestamp=True, llm_kwargs={"do_sample": False},
+        )
+        if len(results) != 1:
+            raise RuntimeError("Expected one Nano result per speech interval")
+        raw = results[0]
+        return {"text": raw["text"], "timestamps": raw.get("timestamps"),
+                "timestamp_alignment_failure": raw.get("timestamp_alignment_failure"),
+                "ctc_text": raw.get("ctc_text")}
+
     def _infer(self, clip, speaker_count, return_centers):
         # AutoModel.generate merges Nano's relative CTC times across VAD cuts
         # and collapses speaker changes inside a cut. Keep both timelines here.
@@ -105,16 +129,7 @@ class SpeechEngine:
         pipe = self.pipeline
         chunks, window_times, embeddings = [], [], []
         for start, end, samples in self._speech_intervals(clip):
-            results = pipe.inference(
-                self.torch.from_numpy(samples), model=pipe.model, kwargs=dict(pipe.kwargs),
-                fs=SAMPLE_RATE, batch_size=1, language="zh", itn=True,
-                output_timestamp=True, llm_kwargs={"do_sample": False},
-            )
-            if len(results) != 1:
-                raise RuntimeError("Expected one Nano result per speech interval")
-            raw = results[0]
-            chunks.append((start, end, {"text": raw["text"], "timestamps": raw.get("timestamps"),
-                                        "timestamp_alignment_failure": raw.get("timestamp_alignment_failure")}))
+            chunks.append((start, end, self._recognize(samples)))
             windows = sv_chunk([[start / 1000, end / 1000, samples]])
             items = pipe.inference(
                 [window[2] for window in windows], model=pipe.spk_model,
@@ -135,8 +150,15 @@ class SpeechEngine:
 
     def transcribe(self, clip: AudioClip, speaker_count: int | None, records: list[dict] | None, threshold: float) -> dict:
         started = time.perf_counter()
+        if self.noise_reviewer is not None:
+            self._apply_cpu_threads()
         with self.torch.inference_mode():
             chunks, turns, centers = self._infer(clip, speaker_count, records is not None)
+            if self.noise_reviewer is not None:
+                # Speaker clustering can change the inference thread's OpenMP setting.
+                self._apply_cpu_threads()
+                first_pass_s = time.perf_counter() - started
+                chunks = self.noise_reviewer.review(chunks, clip, first_pass_s=first_pass_s)
         alignment_failures = Counter()
         text, parts = transcript_parts(chunks, turns, self.pipeline.model.ctc_tokenizer, alignment_failures)
         if alignment_failures:

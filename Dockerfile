@@ -110,12 +110,15 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=600s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=4)"]
 
 FROM runtime AS runtime-gpu
-ENV DEVICE=cuda:0 NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+ENV DEVICE=cuda:0 NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility NOISE_REVIEW=1
 
 FROM runtime-${BUILD_PROFILE} AS configured-runtime
 # Apply the Python-only diagnostics after copying the locked dependencies so
 # a change to the diagnostics does not reinstall PyTorch and its CUDA wheels.
 USER root
+COPY requirements-noise-review.txt /tmp/
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install --no-deps --only-binary=:all: --require-hashes -r /tmp/requirements-noise-review.txt
 RUN --network=none python scripts/instrument_ctc_alignment.py
 USER 10001:10001
 

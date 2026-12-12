@@ -45,6 +45,7 @@ class Settings:
     gpu_workers: int | None = 1
     gpu_worker_memory_mib: int = DEFAULT_GPU_WORKER_MEMORY_MIB
     auto_gpu_threads: bool = False
+    noise_review: bool = False
 
     @property
     def inference_workers(self) -> int:
@@ -59,6 +60,8 @@ class Settings:
             raise ValueError("GPU_WORKERS must be auto or a positive integer")
         if self.device == "cpu" and self.gpu_workers not in (None, 1):
             raise ValueError("Multiple GPU workers require CUDA inference")
+        if self.noise_review and self.device == "cpu":
+            raise ValueError("NOISE_REVIEW requires CUDA inference")
         if self.gpu_worker_memory_mib < 1:
             raise ValueError("GPU_WORKER_MEMORY_MIB must be positive")
         if self.metrics_port is not None and not 0 <= self.metrics_port <= 65535:
@@ -85,6 +88,9 @@ class Settings:
         checkpoint_mmap = os.getenv("MODEL_CHECKPOINT_MMAP", "0")
         if checkpoint_mmap not in {"0", "1"}:
             raise ValueError("MODEL_CHECKPOINT_MMAP must be 0 or 1")
+        noise_review = os.getenv("NOISE_REVIEW", "0")
+        if noise_review not in {"0", "1"}:
+            raise ValueError("NOISE_REVIEW must be 0 or 1")
         device = os.getenv("DEVICE", "cuda:0")
         workers_setting = os.getenv("CPU_WORKERS", "auto" if device == "cpu" else "1")
         threads_setting = os.getenv("CPU_THREADS", "auto")
@@ -137,4 +143,5 @@ class Settings:
             callback_timeout_seconds=float(os.getenv("CALLBACK_TIMEOUT_SECONDS", "10")),
             metrics_port=int(metrics_port) if metrics_port else None,
             model_checkpoint_mmap=checkpoint_mmap == "1",
+            noise_review=noise_review == "1",
         )

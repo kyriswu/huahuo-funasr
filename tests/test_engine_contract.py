@@ -108,6 +108,58 @@ def test_startup_reuses_verified_models_but_loads_independent_pipelines(tmp_path
     assert [role for role, _, _ in load_calls] == ["asr", "vad", "speaker"] * 2
 
 
+def test_silero_import_cannot_change_configured_inference_threads(monkeypatch, tmp_path, startup_models):
+    torch, _, _ = startup_models
+    threads = [4]
+    torch.get_num_threads = lambda: threads[0]
+    torch.set_num_threads = lambda count: threads.__setitem__(0, count)
+    torch.cuda = SimpleNamespace(
+        is_available=lambda: True, set_device=lambda _: None, get_device_name=lambda _: "A10",
+    )
+    torch.device = lambda device: device
+    torch.ones = lambda *args, **kwargs: SimpleNamespace(sum=lambda: SimpleNamespace(item=lambda: 1))
+    torch.__version__ = "test"
+    torch.version = SimpleNamespace(cuda="test")
+    reviewer = object()
+
+    def load_silero():
+        torch.set_num_threads(1)
+        return reviewer
+
+    monkeypatch.setattr("app.engine.load_noise_reviewer", load_silero)
+    engine = SpeechEngine(Settings(model_root=tmp_path, cpu_threads=2, noise_review=True))
+    assert engine.noise_reviewer is reviewer
+    assert torch.get_num_threads() == 2
+
+
+def test_review_uses_the_configured_thread_count_after_clustering():
+    thread_count = 4
+
+    def set_threads(count):
+        nonlocal thread_count
+        thread_count = count
+
+    def infer(*_):
+        assert thread_count == 2
+        set_threads(4)
+        return [], [], None
+
+    def review(chunks, *_args, **_kwargs):
+        assert thread_count == 2
+        return chunks
+
+    engine = SpeechEngine.__new__(SpeechEngine)
+    engine.settings = Settings(cpu_threads=2, noise_review=True)
+    engine.torch = SimpleNamespace(inference_mode=nullcontext, get_num_threads=lambda: thread_count,
+                                   set_num_threads=set_threads)
+    engine.pipeline = SimpleNamespace(model=SimpleNamespace(ctc_tokenizer=None))
+    engine.noise_reviewer = SimpleNamespace(review=review)
+    engine._infer = infer
+
+    engine.transcribe(AudioClip(np.zeros(16000, dtype=np.float32)), None, None, .5)
+    assert thread_count == 2
+
+
 @pytest.mark.parametrize(("mmap", "asr_zip"), [(False, True), (True, True), (True, False)])
 def test_startup_only_maps_eligible_weights_when_enabled(tmp_path, startup_models, mmap, asr_zip):
     torch, loader, calls = startup_models
