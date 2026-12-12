@@ -267,6 +267,7 @@ GPU 容器按分配到的 CUDA 设备查询空闲显存，扣除余量后用每�
 | `MODEL_CHECKPOINT_MMAP` | `0` | `0` 为常规加载，`1` 为实验模式，对兼容 ZIP 格式的 ASR 和标点权重启用内存映射 |
 | `BATCH_SIZE_S` | `120` | Nano 每次识别一个 VAD 区间，单区间上限为该值与 30 秒的较小值 |
 | `MAX_SPEAKERS` | `15` | 自动聚类人数上限，显式 `speaker_count` 优先 |
+| `SPEAKER_MERGE_THRESHOLD` | `0.78` | 同一录音内，自动合并说话人簇使用的余弦相似度阈值。取值大于 0 且小于等于 1。 |
 | `VOICEPRINT_THRESHOLD` | `0.5` | 默认原始余弦匹配阈值 |
 | `MAX_UPLOAD_MB` | `1024` | 每份上传音频的大小上限，单位 MiB |
 | `MAX_AUDIO_SECONDS` | `21600` | 转写音频最长秒数，可设为更低的正整数 |

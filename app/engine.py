@@ -52,6 +52,7 @@ class SpeechEngine:
                 frontend_conf={"dither": 0.0} if settings.device.startswith("cuda") else {},
                 vad_model=str(settings.model_root / "vad"),
                 spk_model=str(settings.model_root / "speaker"),
+                spk_kwargs={"cb_kwargs": {"merge_thr": settings.speaker_merge_threshold}},
                 vad_kwargs={"max_single_segment_time": min(30, settings.batch_size_s) * 1000},
                 device=settings.device, ncpu=settings.cpu_threads,
                 max_num_spks=settings.max_speakers,
@@ -64,6 +65,7 @@ class SpeechEngine:
             actual = getattr(self.pipeline, name)["device"]
             if settings.device.startswith("cuda") and not actual.startswith("cuda"):
                 raise RuntimeError(f"{name} unexpectedly loaded on {actual}")
+        logger.info("CAM++ cluster merge threshold %.5f", self.pipeline.cb_model.model_config["merge_thr"])
         logger.info("Configured %d CPU inference threads for %s", settings.cpu_threads, settings.device)
         logger.info("Nano, VAD and speaker models loaded from verified local files")
 
