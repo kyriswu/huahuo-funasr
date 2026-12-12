@@ -7,6 +7,18 @@ from app.gpu_resources import plan_gpu_inference
 from app.settings import Settings
 
 
+def test_speaker_cluster_threshold_is_independent_of_identity_matching(monkeypatch):
+    monkeypatch.delenv("SPEAKER_MERGE_THRESHOLD", raising=False)
+    assert Settings.from_env().speaker_merge_threshold == 0.78
+    monkeypatch.setenv("SPEAKER_MERGE_THRESHOLD", "0.67767")
+    assert Settings.from_env().speaker_merge_threshold == 0.67767
+    assert Settings.from_env().voiceprint_threshold == Settings().voiceprint_threshold
+    for invalid in ("0", "1.1", "nan"):
+        monkeypatch.setenv("SPEAKER_MERGE_THRESHOLD", invalid)
+        with pytest.raises(ValueError, match="SPEAKER_MERGE_THRESHOLD"):
+            Settings.from_env()
+
+
 @pytest.fixture
 def cpu_cgroup_files(tmp_path, monkeypatch):
     proc = tmp_path / "proc"

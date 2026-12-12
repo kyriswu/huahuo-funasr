@@ -46,6 +46,7 @@ class Settings:
     gpu_worker_memory_mib: int = DEFAULT_GPU_WORKER_MEMORY_MIB
     auto_gpu_threads: bool = False
     noise_review: bool = False
+    speaker_merge_threshold: float = 0.78
 
     @property
     def inference_workers(self) -> int:
@@ -75,6 +76,8 @@ class Settings:
                 raise ValueError(f"{field} must be positive")
         if self.max_audio_seconds > MAX_TRANSCRIPTION_SECONDS:
             raise ValueError(f"MAX_AUDIO_SECONDS must be at most {MAX_TRANSCRIPTION_SECONDS}")
+        if not 0 < self.speaker_merge_threshold <= 1:
+            raise ValueError("SPEAKER_MERGE_THRESHOLD must be in (0, 1]")
         if not -1 <= self.voiceprint_threshold <= 1:
             raise ValueError("VOICEPRINT_THRESHOLD must be in [-1, 1]")
         if not 0 < self.min_voice_seconds <= self.max_voiceprint_seconds:
@@ -131,6 +134,7 @@ class Settings:
             decode_timeout_seconds=int(os.getenv("DECODE_TIMEOUT_SECONDS", "120")),
             batch_size_s=int(os.getenv("BATCH_SIZE_S", "120")),
             max_speakers=int(os.getenv("MAX_SPEAKERS", "15")),
+            speaker_merge_threshold=float(os.getenv("SPEAKER_MERGE_THRESHOLD", str(cls.speaker_merge_threshold))),
             voiceprint_threshold=float(os.getenv("VOICEPRINT_THRESHOLD", "0.5")),
             max_pending_tasks=int(os.getenv("MAX_PENDING_TASKS", str(max(DEFAULT_MAX_PENDING_TASKS, cpu_workers, gpu_workers or 1)))),
             max_task_result_mb=int(os.getenv("MAX_TASK_RESULT_MB", "16")),

@@ -62,6 +62,7 @@ def startup_models(monkeypatch, tmp_path):
     class AutoModel:
         def __init__(self, **kwargs):
             assert "punc_model" not in kwargs
+            self.cb_model = SimpleNamespace(model_config=kwargs["spk_kwargs"]["cb_kwargs"])
             self.model = SimpleNamespace(ctc=True, ctc_tokenizer=True, ctc_decoder=True)
             for name, field in (("kwargs", "model"), ("vad_kwargs", "vad_model"),
                                 ("spk_kwargs", "spk_model")):
@@ -97,7 +98,7 @@ def test_startup_reuses_verified_models_but_loads_independent_pipelines(tmp_path
         return model_lock, "test-model"
 
     monkeypatch.setattr("app.engine.verify_models", verify)
-    settings = Settings(model_root=tmp_path, model_lock=tmp_path / "lock.json", device="cpu")
+    settings = Settings(model_root=tmp_path, model_lock=tmp_path / "lock.json", device="cpu", speaker_merge_threshold=0.67767)
     first = SpeechEngine(settings)
     second = SpeechEngine(settings, verified_models=(first.lock, first.model_id))
 
@@ -105,6 +106,7 @@ def test_startup_reuses_verified_models_but_loads_independent_pipelines(tmp_path
     assert first.lock is second.lock is model_lock
     assert first.model_id == second.model_id == "test-model"
     assert first.pipeline is not second.pipeline
+    assert first.pipeline.cb_model.model_config == second.pipeline.cb_model.model_config == {"merge_thr": 0.67767}
     assert [role for role, _, _ in load_calls] == ["asr", "vad", "speaker"] * 2
 
 
