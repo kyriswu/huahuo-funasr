@@ -112,7 +112,7 @@ class SpeechEngine:
         results = pipe.inference(
             self.torch.from_numpy(samples), model=pipe.model, kwargs=dict(pipe.kwargs),
             fs=SAMPLE_RATE, batch_size=1, language="zh", itn=True,
-            output_timestamp=True, llm_kwargs={"do_sample": False},
+            output_timestamp=True, output_ctc_timestamps=False, llm_kwargs={"do_sample": False},
         )
         if len(results) != 1:
             raise RuntimeError("Expected one Nano result per speech interval")

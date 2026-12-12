@@ -68,7 +68,7 @@ class VoiceprintStore:
         self.directory = directory
         self.model_id = model_id
         directory.mkdir(parents=True, exist_ok=True)
-        self.records()  # Fail startup on incompatible or corrupt stored data.
+        self.records()  # Validate the gallery when it is opened, including before the first write.
 
     @contextmanager
     def _locked(self, exclusive: bool = False):

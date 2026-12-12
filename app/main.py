@@ -187,7 +187,8 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
             state.active_engines = 0
             state.last_rejection = -float("inf")
             engine = state.engine = await run_in_threadpool(engine_factory, runtime_settings)
-            state.store = VoiceprintStore(settings.data_dir / "voiceprints", engine.model_id)
+            state.store = None
+            state.store_lock = Lock()
             slots = state.inference_engines = SimpleQueue()
             tasks = state.tasks = TaskManager(
                 runtime_settings, metrics, process_task_audio, lambda engine: release_engine(state, engine), callback_sender,
@@ -323,11 +324,18 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
         with source:
             return decode_audio(source, settings, max_seconds)
 
+    def voiceprint_store() -> VoiceprintStore:
+        state = application.state
+        with state.store_lock:
+            if state.store is None:
+                state.store = VoiceprintStore(settings.data_dir / "voiceprints", state.engine.model_id)
+            return state.store
+
     def run_transcription(engine, source: BinaryIO, options: dict, mode: str) -> dict:
         state = application.state
         with state.metrics.stage.labels(mode, "decode").time():
             clip = decode_upload(source, settings.max_audio_seconds)
-        records = state.store.records() if options["identify_speakers"] else None
+        records = voiceprint_store().records() if options["identify_speakers"] else None
         with state.metrics.stage.labels(mode, "inference").time():
             return engine.transcribe(clip, options["speaker_count"], records, options["threshold"])
 
@@ -431,8 +439,8 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
         )
 
     @application.get("/v1/voiceprints", dependencies=[Depends(check_token)])
-    def list_voiceprints(request: Request):
-        return {"voiceprints": [VoiceprintStore.public(item) for item in request.app.state.store.records()]}
+    def list_voiceprints():
+        return {"voiceprints": [VoiceprintStore.public(item) for item in voiceprint_store().records()]}
 
     # Static routes precede /{speaker_id} so identify/verify cannot be mistaken for IDs.
     @inference.post("/v1/voiceprints/identify", dependencies=[Depends(check_token)])
@@ -444,7 +452,7 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
         engine = request.state.inference_engine
         clip = decode_upload(file.file, settings.max_voiceprint_seconds)
         embedding, seconds = engine.embedding(clip)
-        result = match_voiceprint(embedding, request.app.state.store.records(), selected_threshold(threshold), top_k)
+        result = match_voiceprint(embedding, voiceprint_store().records(), selected_threshold(threshold), top_k)
         return {**result, "speech_seconds": round(seconds, 3), "model_id": engine.model_id}
 
     @inference.post("/v1/voiceprints/verify", dependencies=[Depends(check_token)])
@@ -473,13 +481,13 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
             raise HTTPException(422, "speaker_id is reserved")
         clip = decode_upload(file.file, settings.max_voiceprint_seconds)
         embedding, seconds = request.state.inference_engine.embedding(clip)
-        return request.app.state.store.put(speaker_id, name, embedding, seconds, replace)
+        return voiceprint_store().put(speaker_id, name, embedding, seconds, replace)
 
     @application.delete("/v1/voiceprints/{speaker_id}", dependencies=[Depends(check_token)])
-    def remove(request: Request, speaker_id: str):
+    def remove(speaker_id: str):
         ensure_valid_id(speaker_id)
         try:
-            request.app.state.store.delete(speaker_id)
+            voiceprint_store().delete(speaker_id)
         except KeyError:
             raise HTTPException(404, "Voiceprint not found") from None
         return {"deleted": speaker_id}

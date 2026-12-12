@@ -2,10 +2,18 @@
 
 from pathlib import Path
 import sysconfig
+from textwrap import indent
 
 
 def instrument_ctc_alignment(root: Path):
     nano = root / "funasr/models/fun_asr_nano"
+    greedy_alignment = '''            target_ids = torch.tensor(
+                self.ctc_tokenizer.encode(result["ctc_text"]), dtype=torch.int64
+            )
+            result["ctc_timestamps"] = forced_align(
+                ctc_result["ctc_logits"], target_ids, self.blank_id
+            )
+'''
     updates = {
         nano / "tools/utils.py": [
             ("def forced_align(log_probs: torch.Tensor, targets: torch.Tensor, blank: int = 0):",
@@ -27,6 +35,8 @@ def instrument_ctc_alignment(root: Path):
              "    return items\n"),
         ],
         nano / "model.py": [
+            (greedy_alignment, '            result["ctc_timestamps"] = []\n'
+             '            if kwargs.get("output_ctc_timestamps", True):\n' + indent(greedy_alignment, "    ")),
             ('            result["timestamps"] = forced_align(ctc_result["ctc_logits"], target_ids, self.blank_id)\n',
              '            diagnostics = {}\n'
              '            result["timestamps"] = forced_align(ctc_result["ctc_logits"], target_ids, self.blank_id, diagnostics=diagnostics)\n'

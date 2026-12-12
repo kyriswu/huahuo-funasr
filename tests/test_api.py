@@ -73,6 +73,21 @@ def test_probe_and_enrollment_lifecycle(client, audio_bytes):
     assert client.delete("/v1/voiceprints/alice").status_code == 404
 
 
+def test_broken_legacy_gallery_only_affects_gallery_requests(tmp_path, audio_bytes):
+    gallery = tmp_path / "voiceprints"
+    gallery.mkdir()
+    damaged = gallery / "alice.json"
+    damaged.write_text("{}")
+    with TestClient(create_app(Settings(data_dir=tmp_path), FakeEngine)) as instance:
+        assert instance.get("/readyz").status_code == 200
+        assert instance.post("/v1/transcriptions", files={"file": ("a.wav", audio_bytes)}).status_code == 200
+        assert instance.app.state.store is None
+        assert instance.get("/v1/voiceprints").status_code == 503
+        assert damaged.read_text() == "{}"
+        damaged.unlink()
+        assert instance.get("/v1/voiceprints").json() == {"voiceprints": []}
+
+
 def test_openapi_exposes_synchronous_transcription(client):
     schema = client.get("/openapi.json").json()
     paths = schema["paths"]

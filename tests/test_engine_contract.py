@@ -208,6 +208,7 @@ def test_engine_offsets_each_vad_and_clusters_all_windows_once(monkeypatch):
             return [{"value": [[300, 900], [1200, 2000]]}]
         if model is pipe.model:
             assert options["batch_size"] == 1 and options["output_timestamp"]
+            assert options["output_ctc_timestamps"] is False
             assert options["language"] == "zh" and options["itn"]
             calls.append(len(samples))
             return [{"text": "好。", "timestamps": [
