@@ -19,6 +19,7 @@ MAX_REVIEW_SEGMENTS = 256
 MAX_REVIEW_AUDIO_MS = 900_000
 MAX_REVIEW_SECONDS = 15.0
 MIN_CTC_AGREEMENT = 0.35
+MIN_TEXT_WITH_EMPTY_CTC = 32
 logger = logging.getLogger(__name__)
 
 
@@ -35,15 +36,21 @@ def suspected_noise(raw):
     ctc = raw.get("ctc_text")
     if len(text) < 4 or not isinstance(ctc, str):
         return False
-    ctc = _normalized(ctc)
     failure = raw.get("timestamp_alignment_failure")
     if failure:
-        if not isinstance(failure, dict) or failure.get("reason") != "insufficient_ctc_frames" or not ctc:
+        if not isinstance(failure, dict) or failure.get("reason") != "insufficient_ctc_frames":
+            return False
+        # Frame exhaustion and a genuinely empty acoustic decode can occur together.
+        # Require a substantial hypothesis before asking Silero to review it.
+        if ctc == "":
+            return len(text) >= MIN_TEXT_WITH_EMPTY_CTC
+        ctc = _normalized(ctc)
+        if not ctc:
             return False
         # Even matching every CTC character would leave the generated text below the threshold.
         return 2 * len(ctc) < MIN_CTC_AGREEMENT * (len(text) + len(ctc))
     # Count agreement relative to both transcripts, including short CTC hypotheses.
-    return SequenceMatcher(None, text, ctc, autojunk=False).ratio() < MIN_CTC_AGREEMENT
+    return SequenceMatcher(None, text, _normalized(ctc), autojunk=False).ratio() < MIN_CTC_AGREEMENT
 
 
 @dataclass
