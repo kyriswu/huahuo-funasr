@@ -18,6 +18,7 @@ SILERO_JIT_SHA256 = "e1122837f4154c511485fe0b9c64455f7b929c96fbb8d79fbdb336383eb
 MAX_REVIEW_SEGMENTS = 256
 MAX_REVIEW_AUDIO_MS = 900_000
 MAX_REVIEW_SECONDS = 15.0
+MIN_CTC_AGREEMENT = 0.35
 logger = logging.getLogger(__name__)
 
 
@@ -32,10 +33,17 @@ def _normalized(text):
 def suspected_noise(raw):
     text = _normalized(raw["text"])
     ctc = raw.get("ctc_text")
-    if len(text) < 4 or not isinstance(ctc, str) or raw.get("timestamp_alignment_failure"):
+    if len(text) < 4 or not isinstance(ctc, str):
         return False
+    ctc = _normalized(ctc)
+    failure = raw.get("timestamp_alignment_failure")
+    if failure:
+        if not isinstance(failure, dict) or failure.get("reason") != "insufficient_ctc_frames" or not ctc:
+            return False
+        # Even matching every CTC character would leave the generated text below the threshold.
+        return 2 * len(ctc) < MIN_CTC_AGREEMENT * (len(text) + len(ctc))
     # Count agreement relative to both transcripts, including short CTC hypotheses.
-    return SequenceMatcher(None, text, _normalized(ctc), autojunk=False).ratio() < 0.35
+    return SequenceMatcher(None, text, ctc, autojunk=False).ratio() < MIN_CTC_AGREEMENT
 
 
 @dataclass

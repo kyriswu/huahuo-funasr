@@ -28,6 +28,41 @@ def test_ctc_agreement_protects_short_supported_speech_and_missing_alignment():
     assert review.suspected_noise({"text": "测试背景声音", "ctc_text": ""})
 
 
+@pytest.mark.parametrize("has_speech", [False, True])
+def test_ctc_frame_exhaustion_with_excess_text_is_reviewed(has_speech):
+    chunks, clip = fixture_chunks([14_880])
+    chunks[0][2].update(
+        text="错误内容" * 149 + "重复",
+        ctc_text="检查该片段是否出现明显异常的输出",
+        timestamp_alignment_failure={"reason": "insufficient_ctc_frames"},
+    )
+    checked = []
+
+    def detect_speech(samples, check):
+        checked.append(len(samples))
+        return has_speech
+
+    result = review.NoiseReviewer(detect_speech).review(chunks, clip, first_pass_s=0)
+    assert checked == [len(clip.samples)]
+    if has_speech:
+        assert result is chunks
+    else:
+        assert result == []
+
+
+@pytest.mark.parametrize(("reason", "ctc_text"), [
+    ("insufficient_ctc_frames", "请确认订单编号 A908"),
+    ("insufficient_ctc_frames", "..."),
+    ("forced_alignment_exception", "你好"),
+])
+def test_ctc_frame_exhaustion_requires_acoustic_text_and_a_large_length_gap(reason, ctc_text):
+    assert not review.suspected_noise({
+        "text": "请确认订单编号 A908",
+        "ctc_text": ctc_text,
+        "timestamp_alignment_failure": {"reason": reason},
+    })
+
+
 @pytest.mark.parametrize(("lengths", "admitted"), [([700] * 263, 256), ([30_000] * 32, 30)])
 def test_review_limits_calls_and_keeps_original_unprocessed_chunks(lengths, admitted):
     chunks, clip = fixture_chunks(lengths)
