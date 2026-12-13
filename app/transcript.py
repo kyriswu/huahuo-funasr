@@ -3,9 +3,10 @@
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
-import math
 import re
 import unicodedata
+
+from app.repetition import trim_unsupported_repetition
 
 
 @dataclass
@@ -53,15 +54,16 @@ def _offsets(text, values, tokenizer):
 
 
 def _timings(values, start, end):
+    """Return an empty list if any token invalidates this interval's timing."""
     times = []
     previous = start
     for item in values:
         left, right = item["start_time"], item["end_time"]
-        if not (math.isfinite(left) and math.isfinite(right) and 0 <= left <= right):
-            raise RuntimeError("Nano returned invalid CTC timestamps")
+        if not (0 <= left <= right < (end - start + _FRAME_MS + 1) / 1000):
+            return []
         a, b = start + round(left * 1000), start + round(right * 1000)
         if a < previous or b > end + _FRAME_MS:
-            raise RuntimeError("Nano CTC timestamps outside the speech interval")
+            return []
         times.append([min(a, end), min(b, end)])
         previous = times[-1][1]
     return times
@@ -147,12 +149,13 @@ def transcript_parts(chunks, turns, tokenizer, alignment_failures: Counter[str] 
     starts = [float(t[0]) for t in turns]
     rows = []
     for start, end, raw in chunks:
-        text = raw["text"]
+        text = trim_unsupported_repetition(raw, end - start)
         if not _spoken(text):
             continue
         values = raw.get("timestamps")
+        times = _timings(values, start, end) if values else []
         gap = " " if rows else ""
-        if not values:
+        if not times:
             if rows and start < rows[-1].end:
                 raise RuntimeError("Nano timestamps overlap between speech intervals")
             # Use the real VAD interval. Text-level timings and speaker changes
@@ -163,14 +166,15 @@ def transcript_parts(chunks, turns, tokenizer, alignment_failures: Counter[str] 
             if alignment_failures is not None:
                 failure = raw.get("timestamp_alignment_failure") or {}
                 reason = failure.get("reason")
-                if reason not in _ALIGNMENT_FAILURES:
+                if values:
+                    reason = "invalid_ctc_timestamps"
+                elif reason not in _ALIGNMENT_FAILURES:
                     reason = "ctc_timestamps_missing" if values is None else "ctc_alignment_empty"
                 error_type = failure.get("error_type")
                 if error_type in _ALIGNMENT_ERRORS:
                     reason = f"{reason}:{error_type}"
                 alignment_failures[reason] += 1
             continue
-        times = _timings(values, start, end)
         offsets = _offsets(text, values, tokenizer)
         cuts = list(_boundaries(text, offsets, times, turns, starts))
         if rows and times[0][0] < rows[-1].end:

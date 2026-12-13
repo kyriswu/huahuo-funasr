@@ -1,5 +1,6 @@
 """Nano-only integration contract for text, native CTC time and CAM++ turns."""
 from copy import deepcopy
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -71,11 +72,29 @@ def test_multi_id_unicode_character_remains_intact_at_a_turn():
     assert text == "郗好" and len(pairs) == 3
 
 
-@pytest.mark.parametrize("stamps", [[{"token":"字","start_time":.2,"end_time":.1}],
-                                   [{"token":"字","start_time":0,"end_time":4.0}]])
-def test_unusable_ctc_timing_fails_explicitly(stamps):
-    with pytest.raises(RuntimeError, match="Nano"):
-        transcript_parts([(0, 1000, {"text":"字","timestamps":stamps})], [(0, 1, 0)], None)
+@pytest.mark.parametrize(("left", "right"), [
+    (.3, .2), (.05, .2), (-.1, .3), (.2, .661),
+    (.2, float("nan")), (.2, float("inf")), (.2, 1e308),
+])
+def test_invalid_token_falls_back_for_its_vad_interval_only(left, right):
+    chunks = [chunk(["好。"], 0, 200), chunk(["接", "着。"], 200, 800), chunk(["再见。"], 800, 1000)]
+    chunks[1][2]["timestamps"][1].update(start_time=left, end_time=right)
+    counts = Counter()
+    text, rows = transcript_parts(chunks, [(0., .5, 0), (.5, 1., 1)], None, counts)
+    assert text == "好。 接着。 再见。"
+    assert [(r.text, r.start, r.end, r.speaker, r.stamps) for r in rows] == [
+        ("好。", 0, 60, 0, [[0, 60]]),
+        ("接着。", 200, 800, None, []),
+        ("再见。", 800, 860, 1, [[800, 860]]),
+    ]
+    assert counts == {"invalid_ctc_timestamps": 1}
+
+
+def test_one_frame_of_ctc_padding_still_uses_token_times():
+    data = chunk(["好。"], 200, 800)
+    data[2]["timestamps"][0].update(start_time=.5, end_time=.66)
+    _, rows = transcript_parts([data], [(0., 1., 0)], None)
+    assert rows[0].stamps == [[700, 800]]
 
 
 @pytest.mark.parametrize(("raw", "turns", "speaker"), [
