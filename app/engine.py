@@ -150,7 +150,8 @@ class SpeechEngine:
         turns, centers = output if return_centers else (output, None)
         return chunks, turns, centers
 
-    def transcribe(self, clip: AudioClip, speaker_count: int | None, records: list[dict] | None, threshold: float) -> dict:
+    def transcribe(self, clip: AudioClip, speaker_count: int | None, records: list[dict] | None, threshold: float,
+                   *, include_token_timestamps: bool = True) -> dict:
         started = time.perf_counter()
         if self.noise_reviewer is not None:
             self._apply_cpu_threads()
@@ -182,13 +183,15 @@ class SpeechEngine:
             "start_ms": int(part.start), "end_ms": int(part.end),
             "text": part.text,
             "speaker_id": f"speaker_{part.speaker}" if part.speaker is not None else None,
-            "timestamps_ms": [[int(a), int(b)] for a, b in part.stamps],
         } for part in parts]
-        elapsed = time.perf_counter() - started
-        return {
+        result = {
             "text": text, "language": "zh",
             "duration_seconds": round(clip.duration_seconds, 3),
-            "processing_seconds": round(elapsed, 3),
-            "timestamps_ms": [stamp for part in parts for stamp in part.stamps],
             "segments": segments, "speakers": speakers,
         }
+        if include_token_timestamps:
+            for segment, part in zip(segments, parts):
+                segment["timestamps_ms"] = part.stamps
+            result["timestamps_ms"] = [stamp for part in parts for stamp in part.stamps]
+        result["processing_seconds"] = round(time.perf_counter() - started, 3)
+        return result

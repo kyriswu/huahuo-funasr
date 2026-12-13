@@ -38,6 +38,12 @@ def test_sdk_request_options_reset_and_center_label_alignment(vector):
     assert first["speakers"][0]["voiceprint"]["speaker_id"] == "alice"
     assert first["segments"][0]["speaker_id"] == "speaker_1"
     assert first["segments"][0]["start_ms"] == 10
+    compact = engine.transcribe(clip, 2, [record], 0.5, include_token_timestamps=False)
+    first.pop("timestamps_ms")
+    assert first["segments"][0].pop("timestamps_ms") == [[10, 100], [100, 200], [200, 240]]
+    for result in (first, compact):
+        result.pop("processing_seconds")
+    assert first == compact
 
 
 def test_gpu_mode_refuses_missing_cuda(monkeypatch):
@@ -263,6 +269,9 @@ def test_engine_serializes_missing_ctc_with_vad_bounds_and_no_guessed_speaker(ca
     assert result["segments"] == [{"start_ms": 200, "end_ms": 900, "text": "继续。",
                                    "speaker_id": None, "timestamps_ms": []}]
     assert result["timestamps_ms"] == result["speakers"] == []
+    compact = engine.transcribe(AudioClip(np.zeros(16000, dtype=np.float32)), None, None, .5,
+                                include_token_timestamps=False)
+    assert compact["segments"] == [{"start_ms": 200, "end_ms": 900, "text": "继续。", "speaker_id": None}]
     assert "revision=test-revision missing=1 intervals=1" in caplog.text
     assert "missing_ms=700 audio_ms=1000" in caplog.text
     assert "insufficient_ctc_frames:RuntimeError" in caplog.text

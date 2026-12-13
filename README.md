@@ -72,6 +72,8 @@ python -m scripts.benchmark_cpu --workers 2 --threads 1 --file /data/sample.wav
 
 同一个 Pod 上，`POST /v1/tasks` 使用相同 `Idempotency-Key`、音频和参数重试时会返回原任务 ID。音频或参数冲突返回 `409`。提交响应丢失时可用同一提交键重试，幂等记录与任务状态一起保留。
 
+只需要段落定位时，`POST /v1/tasks` 可以传 `-F include_token_timestamps=false`。回调和查询均省略全文与分段的 `timestamps_ms`，保留文字、分段起止、说话人和语言。内部 CTC 对齐照常执行。默认仍返回逐 token 时间戳。输出偏好由首次接单决定，使用同一提交键重试仍取回原任务。
+
 ### 签名回调
 
 将接收端的来源加入 `CALLBACK_ALLOWED_ORIGINS`，并在 FunASR 和接收端配置同一 `CALLBACK_SECRET`。白名单按协议、主机和端口匹配，填写如 `https://business.example.com` 或 `http://business:8080`，多个来源用逗号分隔。回调地址可带路径和查询参数，禁止 URL 凭证、片段和重定向。

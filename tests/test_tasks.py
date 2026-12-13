@@ -40,6 +40,39 @@ def callback_settings(tmp_path):
                     callback_secret="test-signing-key", callback_timeout_seconds=2)
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_token_timing_preference_preserves_one_event_on_replay(tmp_path, audio_bytes, compact):
+    delivered = []
+
+    def send(target, body, *args):
+        delivered.append(body)
+        return 503
+
+    class TimedEngine(FakeEngine):
+        def transcribe(self, *args, include_token_timestamps=True):
+            result = super().transcribe(*args)
+            result["segments"] = [{"start_ms": 20, "end_ms": 180, "speaker_id": None, "text": "测试"}]
+            if include_token_timestamps:
+                result["timestamps_ms"] = result["segments"][0]["timestamps_ms"] = [[20, 180]]
+            return result
+
+    with TestClient(create_app(callback_settings(tmp_path), TimedEngine, callback_sender=send)) as client:
+        fields = {"key": "one-recording", "callback_url": "https://receiver.example/hook"}
+        preference = {"include_token_timestamps": "false"} if compact else {}
+        task_id = submit(client, audio_bytes, **fields, **preference)
+        wait_status(client, task_id, callback="failed")
+        # A rolling Worker upgrade may change its response preference after a lost 202.
+        retry = {} if compact else {"include_token_timestamps": "false"}
+        assert submit(client, audio_bytes, **fields, **retry) == task_id
+        pulled = client.get(f"/v1/tasks/{task_id}/result")
+        assert delivered == [pulled.content]
+        result = pulled.json()["result"]
+        assert ("timestamps_ms" in result) is not compact
+        assert ("timestamps_ms" in result["segments"][0]) is not compact
+        assert result["segments"][0]["end_ms"] == 180
+        assert client.app.state.engine.counts == [None]
+
+
 def test_task_receipt_precedes_inference_and_busy_work_is_rejected(tmp_path, audio_bytes):
     with TestClient(create_app(Settings(data_dir=tmp_path), FakeEngine)) as client:
         engine = client.app.state.engine
@@ -146,7 +179,7 @@ def test_unconfirmed_pull_can_retry_same_failure_event_after_ack_window(tmp_path
 
 
 def test_result_size_limit_and_unknown_task_after_restart(tmp_path, audio_bytes, monkeypatch):
-    monkeypatch.setattr(FakeEngine, "transcribe", lambda *args: {"text": "x" * (1024 * 1024)})
+    monkeypatch.setattr(FakeEngine, "transcribe", lambda *args, **kwargs: {"text": "x" * (1024 * 1024)})
     settings = Settings(data_dir=tmp_path, max_task_result_mb=1)
     with TestClient(create_app(settings, FakeEngine)) as client:
         task_id = submit(client, audio_bytes)

@@ -341,7 +341,8 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
             clip = decode_upload(source, settings.max_audio_seconds)
         records = voiceprint_store().records() if options["identify_speakers"] else None
         with state.metrics.stage.labels(mode, "inference").time():
-            return engine.transcribe(clip, options["speaker_count"], records, options["threshold"])
+            return engine.transcribe(clip, options["speaker_count"], records, options["threshold"],
+                                     include_token_timestamps=options.get("include_token_timestamps", True))
 
     def process_task_audio(engine, source: BinaryIO, options: dict) -> tuple[dict | None, dict | None]:
         try:
@@ -365,9 +366,11 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
             raise HTTPException(422, str(error)) from error
 
     async def launch_task(request: Request, file: UploadFile, options: dict, url: str | None,
-                          key: str | None) -> JSONResponse:
+                          key: str | None, *, include_token_timestamps: bool = True) -> JSONResponse:
         target = callback_target(url) if url is not None else None
         source, fingerprint = await run_in_threadpool(prepare_upload, file.file, settings, options, target, key)
+        # Delivery preference only. Replaying a lost 202 must recover the first event, even across Worker upgrades.
+        options["include_token_timestamps"] = include_token_timestamps
         launched = False
         try:
             receipt, launched = request.app.state.tasks.submit(
@@ -421,11 +424,13 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
         identify_speakers: Annotated[bool, Form()] = False,
         threshold: Annotated[float | None, Form(ge=-1, le=1)] = None,
         callback_url: Annotated[str | None, Form(max_length=2048)] = None,
+        include_token_timestamps: Annotated[bool, Form(description="在全文和片段中输出逐 token 时间戳")] = True,
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ):
         options = {"speaker_count": speaker_count, "identify_speakers": identify_speakers,
                    "threshold": selected_threshold(threshold)}
-        return await launch_task(request, file, options, callback_url, idempotency_key)
+        return await launch_task(request, file, options, callback_url, idempotency_key,
+                                 include_token_timestamps=include_token_timestamps)
 
     @application.get("/v1/tasks/{task_id}", dependencies=[Depends(check_token)], summary="查询任务状态")
     def task_status(request: Request, task_id: str):

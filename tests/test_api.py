@@ -29,7 +29,7 @@ class FakeEngine:
         result[0] = 1
         return result, clip.duration_seconds
 
-    def transcribe(self, clip, speaker_count, records, threshold):
+    def transcribe(self, clip, speaker_count, records, threshold, *, include_token_timestamps=True):
         self.counts.append(speaker_count)
         if self.block:
             self.entered.set()
@@ -421,7 +421,7 @@ def test_auto_cpu_slots_process_parallel_transcriptions(tmp_path, audio_bytes, m
             super().__init__(settings)
             assert settings.cpu_threads == 4
 
-        def transcribe(self, clip, speaker_count, records, threshold):
+        def transcribe(self, clip, speaker_count, records, threshold, *, include_token_timestamps=True):
             assigned_engines.append(self)
             barrier.wait()
             return {"text": str(speaker_count)}
