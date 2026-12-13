@@ -279,6 +279,10 @@ def test_cpu_pressure_changes_gpu_admission_without_interruption(tmp_path, audio
             assert len(engines) == 3
             for task in active:
                 assert client.get(f"/v1/tasks/{task}").json()["status"] == "running"
+            # Let the last rejection age out while pressure keeps the limit at one.
+            time.sleep(0.24)
+            pressured.clear()
+            wait_for_capacity(client, 3)
         finally:
             for engine in engines:
                 engine.unblock.set()

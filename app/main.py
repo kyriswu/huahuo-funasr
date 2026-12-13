@@ -244,7 +244,11 @@ def create_app(settings: Settings | None = None, engine_factory=None, callback_s
                         return
                     now = time.monotonic()
                     busy = state.active_engines > 0
-                    demand = busy and now - state.last_rejection <= 2 * CPU_SAMPLE_SECONDS
+                    # Server reserves advertised slots before sending audio, so saturation
+                    # may produce no HTTP rejections after an adaptive limit reduction.
+                    loaded_slot_wanted = (state.active_engines >= state.admission_limit
+                                          and state.admission_limit < state.ready_engines)
+                    demand = busy and (loaded_slot_wanted or now - state.last_rejection <= 2 * CPU_SAMPLE_SECONDS)
                     direction = pressure.step(sample, now, busy, demand)
                     limit = max(1, min(ceiling, state.admission_limit + direction))
                     if limit > state.ready_engines and not await load_one():
