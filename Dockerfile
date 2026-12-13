@@ -67,6 +67,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && cp /opt/funasr-src/UPSTREAM.json /opt/funasr-upstream.json \
     && rm -rf /opt/funasr-src /tmp/funasr-wheel
 
+FROM dependencies AS runtime-dependencies
+RUN --network=none --mount=type=bind,source=scripts/prune_runtime_dependencies.py,target=/tmp/prune_runtime_dependencies.py \
+    python /tmp/prune_runtime_dependencies.py
+
 # Model acquisition is independent of the GPU wheel download and needs no GPU.
 FROM base AS models
 WORKDIR /build
@@ -81,7 +85,7 @@ ENV PATH=/opt/venv/bin:$PATH \
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 MODELSCOPE_OFFLINE=1 \
     HF_HOME=/tmp/funasr-cache/huggingface MODELSCOPE_CACHE=/tmp/funasr-cache/modelscope \
     NUMBA_CACHE_DIR=/tmp/funasr-cache/numba OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
-COPY --from=dependencies /opt/venv /opt/venv
+COPY --from=runtime-dependencies /opt/venv /opt/venv
 COPY --from=dependencies /opt/python-environment.txt /opt/python-environment.txt
 COPY --from=dependencies /opt/funasr-upstream.json /opt/funasr-upstream.json
 COPY --from=models /opt/models /opt/models
@@ -90,7 +94,6 @@ RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home a
     && chown -R app:app /data /opt/app
 WORKDIR /opt/app
 COPY --chown=app:app app/ app/
-COPY --chown=app:app scripts/ scripts/
 COPY --from=models /build/model-lock.json /opt/app/model-lock.json
 LABEL org.opencontainers.image.title="Fun-ASR-Nano offline speech service" \
       org.opencontainers.image.description="Offline ASR, speaker diarization and confirmed result delivery" \
@@ -119,13 +122,15 @@ USER root
 COPY requirements-noise-review.txt /tmp/
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m pip install --no-deps --only-binary=:all: --require-hashes -r /tmp/requirements-noise-review.txt
-RUN --network=none python scripts/instrument_ctc_alignment.py
+RUN --network=none --mount=type=bind,source=scripts/instrument_ctc_alignment.py,target=/tmp/instrument_ctc_alignment.py \
+    python /tmp/instrument_ctc_alignment.py
 USER 10001:10001
 
 FROM configured-runtime AS test
 USER root
 COPY requirements-test.txt /tmp/requirements-test.txt
 RUN --mount=type=cache,target=/root/.cache/pip python -m pip install -r /tmp/requirements-test.txt
+COPY --chown=app:app scripts/ scripts/
 COPY --chown=app:app tests/ tests/
 USER 10001:10001
 CMD ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"]

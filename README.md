@@ -288,6 +288,8 @@ GPU 容器按分配到的 CUDA 设备查询空闲显存，扣除余量后用每�
 
 ## 验证
 
+`release` 和 `production` 使用清理过的运行时依赖。模型、CUDA 动态库和 Python 源码随镜像发货。项目测试、测试依赖和构建脚本留在对应的构建阶段。
+
 运行单元和接口检查：
 
 ```bash
@@ -299,7 +301,8 @@ docker run --rm --network none funasr-eci:test
 
 ```bash
 docker run --rm --platform linux/amd64 --network none \
-  --entrypoint python funasr-eci:nano-cpu scripts/offline_smoke.py
+  -v "$PWD/scripts/offline_smoke.py:/tmp/offline_smoke.py:ro" \
+  --entrypoint python funasr-eci:nano-cpu /tmp/offline_smoke.py
 ```
 
 GPU 验收使用 `funasr-eci:nano-gpu` 并加上 `--gpus all`。验收脚本在 `/data` 下创建并清理独立临时声纹库。

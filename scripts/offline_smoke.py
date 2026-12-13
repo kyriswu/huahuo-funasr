@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise real HTTP inference using baked public samples, including a restart.
 
-Run with: docker run --rm --network none --entrypoint python IMAGE scripts/offline_smoke.py
+Mount this script and run it with Python in a container using --network none.
 Add --gpus all for a GPU image.
 The script starts its own localhost-only server and cleans up its private test gallery.
 """
