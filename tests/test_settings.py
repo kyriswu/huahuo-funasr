@@ -17,6 +17,8 @@ def cpu_cgroup_files(tmp_path, monkeypatch):
     monkeypatch.setenv("DEVICE", "cpu")
     monkeypatch.delenv("CPU_THREADS", raising=False)
     monkeypatch.delenv("CPU_WORKERS", raising=False)
+    monkeypatch.delenv("CPU_BUDGET_MILLICORES", raising=False)
+    monkeypatch.delenv("MEMORY_BUDGET_BYTES", raising=False)
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(32)), raising=False)
     actual_sysconf = os.sysconf
     memory = {"SC_PHYS_PAGES": 64 * 2**30 // 4096, "SC_PAGE_SIZE": 4096}
@@ -68,6 +70,29 @@ def test_cpu_threads_use_tighter_ancestor_quota_or_affinity(cpu_cgroup_files, mo
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0, 2, 4, 6})
     settings = Settings.from_env()
     assert (settings.cpu_workers, settings.cpu_threads) == (1, 4)
+
+
+@pytest.mark.parametrize(("millicores", "memory_gib", "quota", "memory_max_gib", "expected"), [
+    (31850, 63, "max", "max", 7),
+    (15850, 63, "max", "max", 3),
+    (31850, 16, "max", "max", 2),
+    (31850, 63, "800000", 24, 2),
+    (31850, 63, "1600000", 8, 1),
+    (63850, 127, "max", "max", 8),  # The host in this fixture only exposes 32 logical CPUs.
+])
+def test_cpu_workers_use_the_tightest_pod_budget(cpu_cgroup_files, monkeypatch, millicores, memory_gib, quota, memory_max_gib, expected):
+    proc, mount = cpu_cgroup_files
+    (proc / "cgroup").write_text("0::/\n")
+    (proc / "mountinfo").write_text(f"31 22 0:28 / {mount} ro - cgroup2 cgroup rw\n")
+    (mount / "cpu.max").write_text(f"{quota} 100000\n")
+    memory_max = memory_max_gib * 2**30 if isinstance(memory_max_gib, int) else memory_max_gib
+    (mount / "memory.max").write_text(f"{memory_max}\n")
+    monkeypatch.setenv("CPU_THREADS", "4")
+    monkeypatch.setenv("CPU_WORKERS", "auto")
+    monkeypatch.setenv("CPU_BUDGET_MILLICORES", str(millicores))
+    monkeypatch.setenv("MEMORY_BUDGET_BYTES", str(memory_gib * 2**30))
+    settings = Settings.from_env()
+    assert (settings.cpu_workers, settings.cpu_threads) == (expected, 4)
 
 
 def test_cpu_threads_read_v1_cpu_controller(cpu_cgroup_files):

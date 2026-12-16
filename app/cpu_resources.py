@@ -97,9 +97,21 @@ def _cpu_affinity() -> int:
     return affinity or 1
 
 
+def _resource_budget(name: str) -> int | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    if not raw.isascii() or not raw.isdecimal() or int(raw) < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(raw)
+
+
 def available_cpu_threads() -> int:
-    """Bound inference threads by CPU affinity and the visible cgroup hierarchy."""
+    """Bound inference threads by affinity, the cgroup hierarchy and an optional Pod budget."""
     threads = _cpu_affinity()
+    pod_budget = _resource_budget("CPU_BUDGET_MILLICORES")
+    if pod_budget is not None:
+        threads = min(threads, max(1, pod_budget // 1000))
 
     for directory, unified in _cgroup_paths("cpu"):
         quota = _cpu_quota(directory, unified)
@@ -109,13 +121,14 @@ def available_cpu_threads() -> int:
 
 
 def available_memory_bytes() -> int | None:
-    """Return the smallest visible memory limit or physical memory size."""
-    available = None
+    """Return the smallest visible memory, cgroup limit or Pod budget."""
+    available = _resource_budget("MEMORY_BUDGET_BYTES")
     try:
         pages = os.sysconf("SC_PHYS_PAGES")
         page_size = os.sysconf("SC_PAGE_SIZE")
         if pages > 0 and page_size > 0:
-            available = pages * page_size
+            physical = pages * page_size
+            available = physical if available is None else min(available, physical)
     except (AttributeError, OSError, ValueError):
         pass
 
