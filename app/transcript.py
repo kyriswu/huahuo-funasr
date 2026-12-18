@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
-from app.repetition import trim_unsupported_repetition
+from app.repetition import trim_aligned_repetition, trim_unsupported_repetition
 
 
 @dataclass
@@ -154,6 +154,12 @@ def transcript_parts(chunks, turns, tokenizer, alignment_failures: Counter[str] 
             continue
         values = raw.get("timestamps")
         times = _timings(values, start, end) if values else []
+        unsupported_alignment = False
+        if times:
+            cleaned = trim_aligned_repetition(raw)
+            if cleaned != text:
+                text, times = cleaned, []
+                unsupported_alignment = True
         gap = " " if rows else ""
         if not times:
             if rows and start < rows[-1].end:
@@ -166,7 +172,9 @@ def transcript_parts(chunks, turns, tokenizer, alignment_failures: Counter[str] 
             if alignment_failures is not None:
                 failure = raw.get("timestamp_alignment_failure") or {}
                 reason = failure.get("reason")
-                if values:
+                if unsupported_alignment:
+                    reason = "unsupported_aligned_repetition"
+                elif values:
                     reason = "invalid_ctc_timestamps"
                 elif reason not in _ALIGNMENT_FAILURES:
                     reason = "ctc_timestamps_missing" if values is None else "ctc_alignment_empty"

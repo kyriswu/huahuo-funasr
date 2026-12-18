@@ -122,3 +122,83 @@ def test_long_loop_fallback_preserves_text_with_existing_timestamps():
     raw = exhausted("嗯。" * 256, "")
     raw["timestamps"] = [{"token": "嗯"}]
     assert trim_unsupported_repetition(raw, 30_000) == raw["text"]
+
+
+@pytest.mark.parametrize("unit,count", [("确认一下行程", 24), ("继续", 48), ("please", 16)])
+def test_long_repeated_passage_preserves_surrounding_speech_and_response(unit, count):
+    left, right = "我说得很轻。", "嗯，好。你接着说。"
+    raw = exhausted(left + (unit + "。") * count + right, left + unit + right)
+    full, rows = transcript_parts([(300, 30300, raw)], [[.3, 30.3, 2]], None)
+    assert full == left + unit + "。" + right
+    assert [(r.start, r.end, r.speaker, r.stamps) for r in rows] == [(300, 30300, 2, [])]
+
+
+def test_repeated_passage_with_substantial_acoustic_support_is_untouched():
+    raw = exhausted("大家辛苦了。" * 16, "大家辛苦了啊" * 4)
+    assert trim_unsupported_repetition(raw, 30_000) == raw["text"]
+
+
+def test_loop_cut_does_not_duplicate_part_of_the_following_phrase():
+    raw = exhausted("我们先确认。"+"好的，明天再确认。" * 28 + "收到。", "我们先确认好的明天再确认收到")
+    full, _ = transcript_parts([(0, 30000, raw)], [], None)
+    assert full == "我们先确认。好的，明天再确认。收到。"
+
+
+def test_repeated_response_preserves_the_transition_to_the_next_clause():
+    raw = exhausted("听到了。" + "嗯。" * 80 + "嗯，好。", "听到了嗯好")
+    full, _ = transcript_parts([(0, 30000, raw)], [], None)
+    assert full == "听到了。嗯，好。"
+
+
+@pytest.mark.parametrize(("unit", "count"), [
+    ("安排下周的会议", 15), ("继续讨论", 16), ("thank you", 14), ("もう一度", 17),
+])
+def test_aligned_large_loop_with_little_acoustic_support_uses_vad_bounds(unit, count):
+    left, right = "你好，", "收到，好。"
+    text = left + (unit + "。") * count + right
+    raw = aligned(text, left + right)
+    full, rows = transcript_parts([(1000, 31000, raw)], [(1, 31, 2)], None)
+    assert full == left + unit + "。" + right
+    assert [(r.start, r.end, r.speaker, r.stamps) for r in rows] == [(1000, 31000, 2, [])]
+    assert raw["text"] == text and raw["timestamps"]
+
+
+def aligned(text, ctc):
+    return {"text": text, "ctc_text": ctc, "timestamps": [
+        dict(token=c, start_time=i*.06, end_time=(i+1)*.06) for i,c in enumerate(text)
+    ]}
+
+
+@pytest.mark.parametrize(("text", "ctc"), [
+    ("嗯，好。", "好"),
+    ("听清了。" * 5, "听"),
+    ("确认一下。" * 13, "确认"),
+    ("准备核对清单。" * 16, "准备核对清单"),
+    ("准备核对清单。" * 16, "核对清单准备"),
+    ("准备核对清单。" * 16, "正常语音内容" * 5),
+    ("准备核对清单。" * 16, ""),
+    ("准备核对清单。" * 16, None),
+])
+def test_aligned_rule_keeps_short_or_acoustically_supported_speech(text, ctc):
+    from app.repetition import trim_aligned_repetition
+    raw = aligned(text, ctc)
+    assert trim_aligned_repetition(raw) == text
+
+
+def test_aligned_repetition_changes_only_its_vad_interval():
+    from collections import Counter
+    prefix = aligned("轻声说完。", "轻声说完")
+    repeated = aligned("我说的是明天出发。" * 15, "明天")
+    suffix = aligned("嗯，好。", "嗯好")
+    counts = Counter()
+    full, rows = transcript_parts(
+        [(0, 1000, prefix), (1000, 21000, repeated), (21000, 22000, suffix)],
+        [(0., 8., 1), (8., 21., 2), (21., 22., 3)], None, counts
+    )
+    assert full == "轻声说完。 我说的是明天出发。 嗯，好。"
+    assert (rows[0].start, rows[0].speaker, rows[0].stamps) == (
+        0, 1, [[n*60, (n+1)*60] for n in range(len(prefix["text"]))]
+    )
+    assert (rows[1].start, rows[1].end, rows[1].speaker, rows[1].stamps) == (1000, 21000, None, [])
+    assert rows[2].speaker == 3 and rows[2].stamps[0] == [21000, 21060]
+    assert counts == {"unsupported_aligned_repetition": 1}
