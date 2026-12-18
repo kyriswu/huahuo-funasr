@@ -4,6 +4,7 @@ import re
 
 
 _MIN_COPIES = 12
+_LONG_LOOP_COPIES = 64
 # Bound the backreference search even if a future decoder raises its token limit.
 _MAX_SEARCH_CHARS = 4096
 
@@ -15,16 +16,15 @@ def trim_unsupported_repetition(raw, duration_ms):
     if (duration_ms <= 0 or raw.get("timestamps") or not isinstance(failure, dict)
             or failure.get("reason") != "insufficient_ctc_frames" or not isinstance(ctc, str)):
         return text
-    # Test density against the whole VAD cut. Cutting the denominator down to
-    # just the suspected loop would make ordinary spoken emphasis easier to erase.
-    min_size = max(_MIN_COPIES, (30 * duration_ms + 999) // 1000)
-    if len(text) < min_size:
+    # Keep the original whole-interval margins for shorter, high-density loops.
+    dense_min = (30 * duration_ms + 999) // 1000
+    if len(text) < min(dense_min, _LONG_LOOP_COPIES):
         return text
     offsets = [i for i, char in enumerate(text) if char.isalnum()]
-    acoustic = "".join(char for char in ctc.casefold() if char.isalnum())
-    min_size = max(min_size, 4 * len(acoustic) + 1)
-    if not min_size <= len(offsets) <= _MAX_SEARCH_CHARS:
+    if not _MIN_COPIES <= len(offsets) <= _MAX_SEARCH_CHARS:
         return text
+    acoustic = "".join(char for char in ctc.casefold() if char.isalnum())
+    dense_min = max(dense_min, 4 * len(acoustic) + 1)
     body = "".join(text[i] for i in offsets).casefold()
     if len(body) != len(offsets):
         # A case fold expanded a source character. Keep its original boundaries.
@@ -35,15 +35,20 @@ def trim_unsupported_repetition(raw, duration_ms):
     max_width = len(body) // _MIN_COPIES
     cycles = re.compile(rf"(.{{1,{max_width}}}?)\1{{{_MIN_COPIES - 1},}}")
     for match in cycles.finditer(body):
-        if match.end() - match.start() < min_size:
-            continue
         unit = match[1]
+        width = len(unit)
+        first, last = match.span()
+        size = last - first
+        # Unrelated speech in the same CTC transcript cannot support a long loop.
+        if size < dense_min and size < _LONG_LOOP_COPIES * width:
+            continue
         # Give even separated acoustic mentions the benefit of the doubt.
         copies = acoustic.count(unit)
         if copies >= _MIN_COPIES:
             continue
-        first, last = match.span()
-        width = len(unit)
+        if size < dense_min:
+            # The long-loop fallback preserves at least one possible response.
+            copies = max(1, copies)
         # A normalized cycle may start on the last syllable of a preceding
         # word, or end on the first syllable of the following word. Keep that
         # edge through a source separator, or one cycle if there is none.
